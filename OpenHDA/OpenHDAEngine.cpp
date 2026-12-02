@@ -312,7 +312,12 @@ IOReturn EngineImpl::performAudioEngineStop() {
 
 UInt32 EngineImpl::getCurrentSampleFrame() {
     if (!mTransport || mBytesPerFrame == 0) return 0;
-    return (mTransport->getStreamLPIB(mDma) / mBytesPerFrame) % kNumSampleFramesPerBuffer;
+    const UInt32 frames = mTransport->getStreamLPIB(mDma) / mBytesPerFrame;
+    // AppleHDAEngine::getCurrentSampleFrame() reports 0 once LPIB reaches the
+    // cyclic buffer length instead of returning the modulo remainder. Keeping
+    // the modulo introduced a small positive position right at each wrap, which
+    // shifts the erase head/clip window and can crackle at the loop boundary.
+    return (frames < kNumSampleFramesPerBuffer) ? frames : 0;
 }
 
 IOReturn EngineImpl::performFormatChange(void *,
@@ -469,7 +474,9 @@ void EngineImpl::handleBufferWrapInterrupt() {
     IOAudioBridge::engTakeTimeStamp(mOwner, true, reinterpret_cast<AbsoluteTime *>(&wrapAbs));
 
     ++mWrapCount;
-    if (mTransport && mTransport->isDebugEnabled() && (mWrapCount == 1 || (mWrapCount % 100 == 0))) {
+    // Publish periodically even without openhda_debug so loop/timestamp health
+    // can be checked from IORegistry on a normal boot.
+    if (mTransport && (mWrapCount == 1 || (mWrapCount % 100 == 0))) {
         char wbuf[160];
         snprintf(wbuf, sizeof(wbuf), "wraps=%u mix=%u clip=%u conv=%u peak=%d/1000 LPIB=%u",
                  mWrapCount, static_cast<unsigned>(mMixCalls), static_cast<unsigned>(mClipCalls),

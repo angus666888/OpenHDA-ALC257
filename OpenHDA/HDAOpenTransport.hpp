@@ -94,6 +94,7 @@ private:
     void drainRirbUnsolicited();
 
 
+    OSObject                 *mOwner       = nullptr;
     IOPCIDevice              *mPci         = nullptr;
     IOWorkLoop               *mWorkLoop    = nullptr;
     IOMemoryMap              *mBar0Map     = nullptr;
@@ -115,6 +116,7 @@ private:
     uint64_t                  mDmaMask     = 0xFFFFFFFFULL;
 
     uint32_t                  mActiveStreamMask = 0;
+    uint32_t                  mStreamErrorCount = 0; // FIFOE/DESE events since load
 
     void                     *mCbCtx       = nullptr;
     UnsolCallback             mUnsolCb     = nullptr;

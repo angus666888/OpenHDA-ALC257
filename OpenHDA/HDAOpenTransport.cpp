@@ -57,6 +57,7 @@ void HDAOpenTransport::write32(uint32_t off, uint32_t val) {
 
 bool HDAOpenTransport::init(OSObject *owner, IOInterruptEventSource::Action intrAction, IOPCIDevice *pci, IOWorkLoop *workLoop, bool debugLog) {
     if (!owner || !intrAction || !pci || !workLoop) return false;
+    mOwner    = owner;
     mPci      = pci;
     mWorkLoop = workLoop;
     mDebugLog = debugLog;
@@ -169,6 +170,7 @@ void HDAOpenTransport::release() {
         mBar0Map = nullptr;
     }
     mRegs     = nullptr;
+    mOwner    = nullptr;
     mPci      = nullptr;
     mWorkLoop = nullptr;
 }
@@ -398,6 +400,16 @@ void HDAOpenTransport::handleInterrupt() {
         const uint32_t base = hdaStreamBase(sd);
         const uint8_t sts = read8(base + HDA_SD_STS);
         write8(base + HDA_SD_STS, HDA_SD_STS_CLEAR);
+        if (sts & (HDA_SD_STS_FIFOE | HDA_SD_STS_DESE)) {
+            ++mStreamErrorCount;
+            if (mOwner) {
+                char ebuf[96];
+                snprintf(ebuf, sizeof(ebuf), "sd=%u sts=0x%02X errors=%u",
+                         static_cast<unsigned>(sd), static_cast<unsigned>(sts),
+                         static_cast<unsigned>(mStreamErrorCount));
+                reinterpret_cast<IOService *>(mOwner)->setProperty("OpenHDADiagStreamError", ebuf);
+            }
+        }
         if ((sts & HDA_SD_STS_BCIS) && mWrapCb) {
             mWrapCb(mCbCtx, sd);
         }
