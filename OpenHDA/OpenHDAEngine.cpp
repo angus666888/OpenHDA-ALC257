@@ -277,8 +277,10 @@ void EngineImpl::updateJackConnected(bool connected) {
 IOReturn EngineImpl::performAudioEngineStart() {
     if (!mTransport || !mOwner) return kIOReturnNotReady;
 
-    if (mDma.ringVirt) bzero(mDma.ringVirt, mDma.activeBytes);
-
+    // Do NOT zero the DMA ring here. CoreAudio may already have mixed samples
+    // into the mix buffer before start() fires; clearing the ring at this point
+    // discarded those samples and produced a click on every short playback.
+    // The ring is cleared in performAudioEngineStop() instead.
     IOAudioBridge::engTakeTimeStamp(mOwner, false);
     mTransport->startStream(mDma);
     mRunning   = true;
@@ -307,6 +309,11 @@ IOReturn EngineImpl::performAudioEngineStop() {
     mRunning = false;
     if (mOwner) IOAudioBridge::engSetState(mOwner, kIOAudioEngineStopped);
     mTransport->stopStream(mDma);
+    // Clear while the stream is stopped. This prevents the previous short
+    // playback from lingering in the ring and lets the next start go straight
+    // to freshly mixed samples without a start-time bzero discontinuity.
+    if (mDma.ringVirt && mDma.activeBytes) bzero(mDma.ringVirt, mDma.activeBytes);
+    if (mMixBuf && mMixBytes) bzero(mMixBuf, mMixBytes);
     return kIOReturnSuccess;
 }
 
