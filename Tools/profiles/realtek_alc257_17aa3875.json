@@ -1,0 +1,71 @@
+{
+  "name": "Realtek ALC257",
+  "vendorId": 283902551,
+  "subsystemId": 397031541,
+  "afgNid": 1,
+  "output": {
+    "speaker": {
+      "dacNid": 2,
+      "pinNid": 20,
+      "connIndex": 0,
+      "pinCtl": 64,
+      "useEapd": true,
+      "pinHasMute": true,
+      "amp": {
+        "offset": 87,
+        "nsteps": 87,
+        "stepSize": 2,
+        "canMute": false
+      }
+    },
+    "headphone": {
+      "dacNid": 3,
+      "pinNid": 33,
+      "connIndex": 1,
+      "pinCtl": 192,
+      "useEapd": true,
+      "pinHasMute": true,
+      "unsolTag": 1,
+      "amp": {
+        "offset": 87,
+        "nsteps": 87,
+        "stepSize": 2,
+        "canMute": false
+      }
+    },
+    "pcmRatesMask": 96,
+    "pcmBitsMask": 14
+  },
+  "input": {
+    "internalMic": {
+      "adcNid": 8,
+      "mixerNid": 35,
+      "pinNid": 18,
+      "connIndex": 5,
+      "pinCtl": 32,
+      "amp": {
+        "offset": 23,
+        "nsteps": 63,
+        "stepSize": 2,
+        "canMute": true
+      }
+    },
+    "externalMic": {
+      "adcNid": 9,
+      "mixerNid": 34,
+      "pinNid": 25,
+      "connIndex": 1,
+      "pinCtl": 36,
+      "unsolTag": 2,
+      "amp": {
+        "offset": 23,
+        "nsteps": 63,
+        "stepSize": 2,
+        "canMute": true
+      }
+    },
+    "pcmRatesMask": 1376,
+    "pcmBitsMask": 14
+  },
+  "initVerbs": []
+}
