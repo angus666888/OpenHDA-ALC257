@@ -159,6 +159,9 @@ private:
     HDAJackType       mJackType      = HDAJackType::None;
     HDAJackType       mLastAppliedJackType = HDAJackType::None;
     uint16_t          mLastCoef46    = 0;
+    // Hardware settling delay is only safe before engines exist. Runtime jack
+    // polling shares the device workloop with audio IRQ/timestamp callbacks.
+    bool              mJackDetectInitialized = false;
     uint8_t           mSpkVolL       = 0;
     uint8_t           mSpkVolR       = 0;
     bool              mSpkMuted      = false;

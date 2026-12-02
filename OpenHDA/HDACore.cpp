@@ -379,6 +379,13 @@ bool HDACore::isRealtekComboCodec() const {
 }
 
 void HDACore::runComboJackDetect() {
+    // The first call happens from initCodecHardware() before any IOAudioEngine
+    // exists, so a settling sleep is safe there. Later calls run from the 500 ms
+    // jack timer on the same workloop as HDA interrupts and takeTimeStamp;
+    // sleeping there starves the audio engine and produces periodic pops.
+    const bool initialDetect = !mJackDetectInitialized;
+    if (initialDetect) mJackDetectInitialized = true;
+
     if (!isRealtekComboCodec()) {
         mExtMicPlugged = isExternalMicPlugged();
         mJackType      = mExtMicPlugged ? HDAJackType::Headset_CTIA
@@ -418,7 +425,7 @@ void HDACore::runComboJackDetect() {
         // COEF 0x45 still has to be armed by software: bit 10 = headset-mic path,
         // bit 13 selects OMTP. A plain TRS plug leaves both clear (0xC089).
         // Without this the ADC sees a grounded mic line -> digital silence.
-        IOSleep(150);
+        if (initialDetect) IOSleep(150); // first boot only; 500 ms poll is the runtime settle delay
         const uint16_t val = readCoef(0x46);
         mLastCoef46 = val;
         const uint16_t bits = static_cast<uint16_t>(val & 0x0070u);
@@ -451,7 +458,7 @@ void HDACore::runComboJackDetect() {
 
     if (uajMode == 3) {
         writeCoef(0x45, 0x5089); // Explicit hardware Auto-UAJ
-        IOSleep(200);
+        if (initialDetect) IOSleep(200); // first boot only
         mLastCoef46    = readCoef(0x46);
         mJackType      = HDAJackType::Headset_CTIA;
         mExtMicPlugged = true;
@@ -463,7 +470,7 @@ void HDACore::runComboJackDetect() {
     writeCoef(0x1B, 0x0E4B);
     writeCoef(0x45, 0xD089);
     writeCoef(0x49, 0x0149);
-    IOSleep(250);
+    if (initialDetect) IOSleep(250); // first boot only
 
     const uint16_t val = readCoef(0x46);
     mLastCoef46 = val;

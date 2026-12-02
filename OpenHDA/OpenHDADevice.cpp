@@ -91,16 +91,23 @@ void DeviceImpl::removeEndpointEngine(EndpointKind kind) {
 void DeviceImpl::syncJackStates() {
     const bool hpPlug  = mCore.currentHeadphonePlugged() && mCore.hasDualOutput();
     const bool micPlug = mCore.currentExtMicPlugged()    && mCore.hasDualInput();
+    const bool hpChanged  = (mLastJackHp  < 0) || (hpPlug  != (mLastJackHp  != 0));
+    const bool micChanged = (mLastJackMic < 0) || (micPlug != (mLastJackMic != 0));
 
     // The external engines are permanent: CoreAudio only auto-switches the default
     // device when the 'jack' control on an *existing* device flips 0 -> 1. Creating a
     // brand-new IOAudioEngine on plug never triggers the switch.
+    // Only publish real edges. Re-sending the same jack value also sends a format
+    // change notification and can interrupt a live stream, so it must not happen
+    // on every unsolicited event or while the state is merely being re-read.
     for (uint32_t i = 0; i < mEngineCount; ++i) {
         EngineImpl *eng = mEngines[i];
         if (!eng) continue;
-        if (eng->kind() == EndpointKind::Headphone)   eng->updateJackConnected(hpPlug);
-        if (eng->kind() == EndpointKind::ExternalMic) eng->updateJackConnected(micPlug);
+        if (hpChanged  && eng->kind() == EndpointKind::Headphone)   eng->updateJackConnected(hpPlug);
+        if (micChanged && eng->kind() == EndpointKind::ExternalMic) eng->updateJackConnected(micPlug);
     }
+    mLastJackHp  = hpPlug  ? 1 : 0;
+    mLastJackMic = micPlug ? 1 : 0;
 
     if (mOwner) {
         char jbuf[192];
