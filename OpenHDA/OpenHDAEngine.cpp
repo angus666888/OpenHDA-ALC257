@@ -325,6 +325,15 @@ IOReturn EngineImpl::performFormatChange(void *,
 
     if (newSampleRate && newSampleRate->whole > 0) {
         mSampleRate = newSampleRate->whole;
+        // performFormatChange() used to reconfigure the HDA controller but leave
+        // IOAudioEngine's own sampleRate at the old value. The erase-head timer,
+        // timestamp loop period and CoreAudio's rate tracking then disagree with
+        // the hardware after a 44.1/48 kHz switch, producing intermittent
+        // position drift and tearing. Publish the new rate back to the engine.
+        if (mOwner) {
+            IOAudioSampleRate engineRate{ mSampleRate, newSampleRate->fraction };
+            IOAudioBridge::engSetSampleRate(mOwner, &engineRate);
+        }
     }
     if (newFormat) {
         mBitDepth      = static_cast<UInt8>(newFormat->fBitDepth);
@@ -340,6 +349,13 @@ IOReturn EngineImpl::performFormatChange(void *,
         mCore->configureInputPathStream(isExternal(), mDma.streamTag, fmtWord);
     } else {
         mCore->configureOutputPathStream(isExternal(), mDma.streamTag, fmtWord);
+    }
+
+    if (mOwner) {
+        char fbuf[128];
+        snprintf(fbuf, sizeof(fbuf), "%s rate=%u bits=%u width=%u bpf=%u FMT=0x%04X",
+                 endpointName(), mSampleRate, mBitDepth, mBitWidth, mBytesPerFrame, fmtWord);
+        reinterpret_cast<IOService *>(mOwner)->setProperty("OpenHDADiagFormat", fbuf);
     }
 
     if (wasRunning) performAudioEngineStart();
