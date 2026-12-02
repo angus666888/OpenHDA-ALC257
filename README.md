@@ -1,0 +1,2 @@
+# OpenHDA-ALC257
+OpenHDA的测试项目，仅针对ALC257，MACOS26
