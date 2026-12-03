@@ -316,6 +316,13 @@ IOReturn EngineImpl::performAudioEngineStart() {
     mConvCalls = 0;
     mPeak      = 0;
     mWrapCount = 0;
+    mFramesClipped = 0;
+    mGapFrames     = 0;
+    mGapCount      = 0;
+    mBackCount     = 0;
+    mLateCount     = 0;
+    mLastClipEnd   = 0;
+    mLastClipValid = false;
 
     const uint32_t sdBase = hdaStreamBase(mDma.streamIndex);
     char diagBuf[192];
@@ -413,6 +420,31 @@ IOReturn EngineImpl::clipOutputSamples(const void *mixBuf, void *sampleBuf,
     if (!mixBuf || !sampleBuf || !streamFormat || numSampleFrames == 0) return kIOReturnSuccess;
     if (streamFormat->fSampleFormat != kIOAudioStreamSampleFormatLinearPCM) return kIOReturnBadArgument;
     if (firstSampleFrame + numSampleFrames > kNumSampleFramesPerBuffer) return kIOReturnBadArgument;
+
+    // Coverage accounting: consecutive clip regions should be contiguous. A
+    // forward jump means frames were never converted (the DMA will underrun),
+    // a backward jump means the same region was converted twice.
+    {
+        const UInt32 expected = mLastClipValid ? (mLastClipEnd % kNumSampleFramesPerBuffer)
+                                               : firstSampleFrame;
+        if (mLastClipValid) {
+            if (firstSampleFrame > expected) {
+                mGapFrames += firstSampleFrame - expected;
+                ++mGapCount;
+            } else if (firstSampleFrame < expected) {
+                ++mBackCount;
+            }
+        }
+        mLastClipEnd   = (firstSampleFrame + numSampleFrames) % kNumSampleFramesPerBuffer;
+        mLastClipValid = true;
+        mFramesClipped += numSampleFrames;
+
+        // How far ahead of the DMA read head does this region sit? Writing a
+        // region that is already being played is an instant glitch.
+        const UInt32 cur   = getCurrentSampleFrame();
+        const UInt32 ahead = (firstSampleFrame + kNumSampleFramesPerBuffer - cur) % kNumSampleFramesPerBuffer;
+        if (ahead < 256u) ++mLateCount;
+    }
 
     ScopedMxcsrGuard mxcsrGuard;
 
@@ -528,7 +560,12 @@ void EngineImpl::handleBufferWrapInterrupt() {
     clock_get_uptime(&nowAbs);
     const UInt32 curFrame = getCurrentSampleFrame();
     uint64_t wrapAbs = nowAbs;
-    if (curFrame > 0 && curFrame <= (kNumSampleFramesPerBuffer / 4) && mSampleRate > 0) {
+    // The IOC bit is only set on the last BDL entry, so this interrupt means the
+    // wrap has already happened and LPIB has advanced curFrame frames past it.
+    // Always back-date the timestamp by that amount; the old <= N/4 gate left a
+    // late interrupt (busy workloop) with an error of up to a full buffer, which
+    // CoreAudio sees as a position jump and turns into an audible stall.
+    if (curFrame > 0 && mSampleRate > 0) {
         const uint64_t deltaNs = (static_cast<uint64_t>(curFrame) * 1000000000ULL) / static_cast<uint64_t>(mSampleRate);
         uint64_t deltaAbs = 0;
         nanoseconds_to_absolutetime(deltaNs, &deltaAbs);
@@ -538,11 +575,13 @@ void EngineImpl::handleBufferWrapInterrupt() {
 
     ++mWrapCount;
     if (mTransport && (mWrapCount == 1 || (mWrapCount % 100 == 0))) {
-        char wbuf[160];
-        snprintf(wbuf, sizeof(wbuf), "wraps=%u mix=%u clip=%u conv=%u peak=%d/1000 LPIB=%u",
-                 mWrapCount, static_cast<unsigned>(mMixCalls), static_cast<unsigned>(mClipCalls),
-                 static_cast<unsigned>(mConvCalls), static_cast<int>(mPeak),
-                 mTransport->getStreamLPIB(mDma));
+        char wbuf[220];
+        snprintf(wbuf, sizeof(wbuf), "wraps=%u clip=%u frames=%u gap=%u/%u back=%u late=%u peak=%d/1000 LPIB=%u",
+                 mWrapCount, static_cast<unsigned>(mClipCalls),
+                 static_cast<unsigned>(mFramesClipped),
+                 static_cast<unsigned>(mGapCount), static_cast<unsigned>(mGapFrames),
+                 static_cast<unsigned>(mBackCount), static_cast<unsigned>(mLateCount),
+                 static_cast<int>(mPeak), mTransport->getStreamLPIB(mDma));
         reinterpret_cast<IOService *>(mOwner)->setProperty("OpenHDADiagWrap", wbuf);
         mPeak = 0; // report peak per 100-lap window instead of latching the max
     }

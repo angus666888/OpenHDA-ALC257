@@ -106,6 +106,17 @@ private:
     volatile uint32_t      mConvCalls     = 0;
     volatile int32_t       mPeak          = 0;
     uint32_t               mWrapCount     = 0;
+
+    // Clip coverage accounting: how many frames actually reach the DMA ring and
+    // whether consecutive clip regions are contiguous. Any shortfall shows up as
+    // a periodic underrun because the ring is never completely refilled.
+    volatile uint32_t      mFramesClipped = 0;
+    volatile uint32_t      mGapFrames     = 0;
+    volatile uint32_t      mGapCount      = 0;
+    volatile uint32_t      mBackCount     = 0;
+    volatile uint32_t      mLateCount     = 0;
+    uint32_t               mLastClipEnd   = 0;
+    bool                   mLastClipValid = false;
 };
 
 } // namespace OpenHDA
