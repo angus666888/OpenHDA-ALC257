@@ -66,6 +66,10 @@ public:
     virtual bool start(IOService *provider) override;
     virtual void stop(IOService *provider) override;
     virtual void free() override;
+    virtual IOReturn callPlatformFunction(const OSSymbol *functionName,
+                                          bool waitForFunction,
+                                          void *param1, void *param2,
+                                          void *param3, void *param4) override;
 
 private:
     static void onPollTimer(OSObject *owner, IOTimerEventSource *sender);

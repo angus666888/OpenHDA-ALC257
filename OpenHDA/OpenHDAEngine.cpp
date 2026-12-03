@@ -4,6 +4,7 @@
 //
 
 #include "OpenHDAEngine.hpp"
+#include "OpenHDADspHook.hpp"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 
@@ -357,6 +358,7 @@ IOReturn EngineImpl::performAudioEngineStart() {
     IOAudioBridge::engSetState(mOwner, kIOAudioEngineRunning);
     mHpfPrevIn[0]  = mHpfPrevIn[1]  = 0.0f;
     mHpfPrevOut[0] = mHpfPrevOut[1] = 0.0f;
+    dspNotifyReset(isInput(), isExternal(), mSampleRate);
     mMixCalls          = 0;
     mClipCalls         = 0;
     mConvCalls         = 0;
@@ -506,7 +508,9 @@ IOReturn EngineImpl::clipOutputSamples(const void *mixBuf, void *sampleBuf,
     const UInt32 ch = streamFormat->fNumChannels;
     const UInt32 startSample = firstSampleFrame * ch;
     const UInt32 sampleCount = numSampleFrames * ch;
-    const float *src = static_cast<const float *>(mixBuf) + startSample;
+    float *work = const_cast<float *>(static_cast<const float *>(mixBuf)) + startSample;
+    dspProcessOutput(isExternal(), work, numSampleFrames, ch, mSampleRate);
+    const float *src = work;
 
     if (streamFormat->fBitWidth == 32) {
         auto *dst = static_cast<int32_t *>(sampleBuf) + startSample;
@@ -599,6 +603,8 @@ IOReturn EngineImpl::convertInputSamples(const void *sampleBuf, void *destBuf,
             dst[i] = y;
         }
     }
+
+    dspProcessInput(isExternal(), dst, numSampleFrames, ch, mSampleRate);
 
     {
         int32_t pk = mPeak;

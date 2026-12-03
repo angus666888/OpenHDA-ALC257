@@ -4,6 +4,7 @@
 //
 
 #include "OpenHDADevice.hpp"
+#include "OpenHDADspHook.hpp"
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 
@@ -287,6 +288,75 @@ IOReturn DeviceImpl::performPowerStateChange(AudioDevicePowerState oldPowerState
     return kIOReturnSuccess;
 }
 
+
+// ============================================================================
+// Optional runtime DSP plugin hook registry (lock-free read path)
+// ============================================================================
+namespace {
+const OpenHDADspHook *gDspHook        = nullptr;
+volatile int32_t      gDspActiveCalls = 0;
+} // namespace
+
+bool registerDspHook(const OpenHDADspHook *hook) {
+    if (!hook || hook->version != kOpenHDADspHookVersion || hook->structSize < sizeof(OpenHDADspHook)) {
+        return false;
+    }
+    __atomic_store_n(&gDspHook, hook, __ATOMIC_RELEASE);
+    IOLog("OpenHDA: DSP hook registered (%s)\n", hook->name ? hook->name : "unnamed");
+    return true;
+}
+
+bool unregisterDspHook(const OpenHDADspHook *hook) {
+    const OpenHDADspHook *cur = __atomic_load_n(&gDspHook, __ATOMIC_ACQUIRE);
+    if (hook && cur != hook) return false;
+    __atomic_store_n(&gDspHook, static_cast<const OpenHDADspHook *>(nullptr), __ATOMIC_RELEASE);
+    // Drain any in-flight real-time audio callback before the DSP kext unloads
+    for (int i = 0; i < 2000; ++i) {
+        if (__atomic_load_n(&gDspActiveCalls, __ATOMIC_ACQUIRE) == 0) break;
+        IODelay(10);
+    }
+    IOLog("OpenHDA: DSP hook unregistered\n");
+    return true;
+}
+
+void dspProcessOutput(bool isExternal,
+                      float *interleavedSamples,
+                      uint32_t numFrames,
+                      uint32_t numChannels,
+                      uint32_t sampleRate) {
+    if (!__atomic_load_n(&gDspHook, __ATOMIC_RELAXED)) return;
+    __atomic_add_fetch(&gDspActiveCalls, 1, __ATOMIC_ACQ_REL);
+    const OpenHDADspHook *hook = __atomic_load_n(&gDspHook, __ATOMIC_ACQUIRE);
+    if (hook && hook->processOutput) {
+        hook->processOutput(hook->context, isExternal, interleavedSamples, numFrames, numChannels, sampleRate);
+    }
+    __atomic_sub_fetch(&gDspActiveCalls, 1, __ATOMIC_RELEASE);
+}
+
+void dspProcessInput(bool isExternal,
+                     float *interleavedSamples,
+                     uint32_t numFrames,
+                     uint32_t numChannels,
+                     uint32_t sampleRate) {
+    if (!__atomic_load_n(&gDspHook, __ATOMIC_RELAXED)) return;
+    __atomic_add_fetch(&gDspActiveCalls, 1, __ATOMIC_ACQ_REL);
+    const OpenHDADspHook *hook = __atomic_load_n(&gDspHook, __ATOMIC_ACQUIRE);
+    if (hook && hook->processInput) {
+        hook->processInput(hook->context, isExternal, interleavedSamples, numFrames, numChannels, sampleRate);
+    }
+    __atomic_sub_fetch(&gDspActiveCalls, 1, __ATOMIC_RELEASE);
+}
+
+void dspNotifyReset(bool isInput, bool isExternal, uint32_t sampleRate) {
+    if (!__atomic_load_n(&gDspHook, __ATOMIC_RELAXED)) return;
+    __atomic_add_fetch(&gDspActiveCalls, 1, __ATOMIC_ACQ_REL);
+    const OpenHDADspHook *hook = __atomic_load_n(&gDspHook, __ATOMIC_ACQUIRE);
+    if (hook && hook->resetState) {
+        hook->resetState(hook->context, isInput, isExternal, sampleRate);
+    }
+    __atomic_sub_fetch(&gDspActiveCalls, 1, __ATOMIC_RELEASE);
+}
+
 } // namespace OpenHDA
 
 // ============================================================================
@@ -309,6 +379,9 @@ bool OpenHDABootDriver::start(IOService *provider) {
           mPci->configRead16(kIOPCIConfigDeviceID));
 
     // If IOAudioFamily is already loaded (e.g., manual kmutil load), bind immediately
+    setProperty("OpenHDADspAttached", false);
+    registerService();
+
     if (OpenHDA::IOAudioBridge::bind()) {
         tryBindAndStartAudio();
         return true;
@@ -388,7 +461,31 @@ void OpenHDABootDriver::tryBindAndStartAudio() {
     IOLog("OpenHDA: delayed binding complete; OpenHDADevice started under PCI controller\n");
 }
 
+IOReturn OpenHDABootDriver::callPlatformFunction(const OSSymbol *functionName,
+                                                 bool waitForFunction,
+                                                 void *param1, void *param2,
+                                                 void *param3, void *param4) {
+    if (functionName) {
+        if (functionName->isEqualTo(OpenHDA::kOpenHDARegisterDspHookFunc)) {
+            const auto *hook = static_cast<const OpenHDA::OpenHDADspHook *>(param1);
+            if (!OpenHDA::registerDspHook(hook)) return kIOReturnBadArgument;
+            setProperty("OpenHDADspAttached", true);
+            if (hook->name) setProperty("OpenHDADspName", hook->name);
+            return kIOReturnSuccess;
+        }
+        if (functionName->isEqualTo(OpenHDA::kOpenHDAUnregisterDspHookFunc)) {
+            const auto *hook = static_cast<const OpenHDA::OpenHDADspHook *>(param1);
+            if (!OpenHDA::unregisterDspHook(hook)) return kIOReturnNotFound;
+            setProperty("OpenHDADspAttached", false);
+            removeProperty("OpenHDADspName");
+            return kIOReturnSuccess;
+        }
+    }
+    return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
 void OpenHDABootDriver::stop(IOService *provider) {
+    OpenHDA::unregisterDspHook(nullptr);
     if (mTimer) {
         mTimer->cancelTimeout();
     }
