@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""codec2kext.py - Convert Linux ALSA HDA codec dumps (.txt/.docx) or JSON profiles
-into a zero-dependency C++ static lookup table (OpenHDA/Generated/CodecProfiles.inc).
+"""codec2kext.py - One-click converter from Linux ALSA HDA codec dumps
+(.txt / no-ext / .docx / .rtf) or JSON profiles into the zero-dependency C++
+static lookup table (OpenHDA/Generated/CodecProfiles.inc).
 
-Usage:
-  python3 Tools/codec2kext.py Codec.docx -o OpenHDA/Generated/CodecProfiles.inc
+Quick one-click usage:
+  python3 Tools/codec2kext.py codec#0.txt
+  python3 Tools/codec2kext.py Codec.docx --merge
   python3 Tools/codec2kext.py dump1.txt custom.json --export-json Tools/profiles -o OpenHDA/Generated/CodecProfiles.inc
 """
 
 import argparse
+import glob
 import json
 import os
 import re
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 
@@ -37,10 +40,12 @@ class NodeInfo:
     nid: int
     kind: str = ""
     wcaps: int = 0
+    has_amp_out_caps: bool = False
     amp_out_ofs: int = 0
     amp_out_nsteps: int = 0
     amp_out_stepsize: int = 0
     amp_out_mute: bool = False
+    has_amp_in_caps: bool = False
     amp_in_ofs: int = 0
     amp_in_nsteps: int = 0
     amp_in_stepsize: int = 0
@@ -57,8 +62,18 @@ class NodeInfo:
     active_conn_idx: int = 0
 
 
+def strip_rtf(raw: str) -> str:
+    """Minimal RTF-to-text stripper for macOS TextEdit .rtf codec dumps."""
+    text = raw.replace("\\\n", "\n").replace("\\par", "\n").replace("\\line", "\n")
+    text = re.sub(r"\\'[0-9a-fA-F]{2}", "", text)
+    text = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", text)
+    text = text.replace("{", "").replace("}", "")
+    return text
+
+
 def read_input_text(path: str) -> str:
-    if path.lower().endswith(".docx"):
+    lower = path.lower()
+    if lower.endswith(".docx"):
         with zipfile.ZipFile(path) as zf:
             xml_bytes = zf.read("word/document.xml")
         root = ET.fromstring(xml_bytes)
@@ -68,7 +83,10 @@ def read_input_text(path: str) -> str:
             lines.append("".join(t.text for t in p.findall(".//w:t", ns) if t.text))
         return "\n".join(lines)
     with open(path, "r", encoding="utf-8", errors="replace") as f:
-        return f.read()
+        data = f.read()
+    if lower.endswith(".rtf") or data.lstrip().startswith("{\\rtf"):
+        return strip_rtf(data)
+    return data
 
 
 def parse_codec_dump(text: str) -> dict:
@@ -80,6 +98,8 @@ def parse_codec_dump(text: str) -> dict:
         "afgNid": 1,
         "defaultPcmRates": 0x0060,  # 44.1k / 48k fallback
         "defaultPcmBits": 0x000E,   # 16 / 20 / 24
+        "defaultAmpOut": {"offset": 0, "nsteps": 0, "stepSize": 0, "canMute": False},
+        "defaultAmpIn": {"offset": 0, "nsteps": 0, "stepSize": 0, "canMute": False},
     }
     nodes: Dict[int, NodeInfo] = {}
     cur: Optional[NodeInfo] = None
@@ -115,6 +135,30 @@ def parse_codec_dump(text: str) -> dict:
         if line.startswith("Default PCM:"):
             in_default_pcm = True
             in_node_pcm = False
+            continue
+        m = re.match(
+            r"^Default Amp-Out caps:\s*ofs=0x([0-9a-fA-F]+),\s*nsteps=0x([0-9a-fA-F]+),\s*stepsize=0x([0-9a-fA-F]+),\s*mute=(\d+)",
+            line,
+        )
+        if m:
+            meta["defaultAmpOut"] = {
+                "offset": int(m.group(1), 16),
+                "nsteps": int(m.group(2), 16),
+                "stepSize": int(m.group(3), 16),
+                "canMute": bool(int(m.group(4))),
+            }
+            continue
+        m = re.match(
+            r"^Default Amp-In caps:\s*ofs=0x([0-9a-fA-F]+),\s*nsteps=0x([0-9a-fA-F]+),\s*stepsize=0x([0-9a-fA-F]+),\s*mute=(\d+)",
+            line,
+        )
+        if m:
+            meta["defaultAmpIn"] = {
+                "offset": int(m.group(1), 16),
+                "nsteps": int(m.group(2), 16),
+                "stepSize": int(m.group(3), 16),
+                "canMute": bool(int(m.group(4))),
+            }
             continue
 
         m = re.match(r"^Node 0x([0-9a-fA-F]+)\s+\[([^\]]+)\]\s+wcaps\s+0x([0-9a-fA-F]+)", line)
@@ -174,6 +218,7 @@ def parse_codec_dump(text: str) -> dict:
             line,
         )
         if m:
+            cur.has_amp_out_caps = True
             cur.amp_out_ofs = int(m.group(1), 16)
             cur.amp_out_nsteps = int(m.group(2), 16)
             cur.amp_out_stepsize = int(m.group(3), 16)
@@ -185,6 +230,7 @@ def parse_codec_dump(text: str) -> dict:
             line,
         )
         if m:
+            cur.has_amp_in_caps = True
             cur.amp_in_ofs = int(m.group(1), 16)
             cur.amp_in_nsteps = int(m.group(2), 16)
             cur.amp_in_stepsize = int(m.group(3), 16)
@@ -222,12 +268,15 @@ def parse_codec_dump(text: str) -> dict:
             expect_conn_list = True
             continue
 
+    if not nodes:
+        raise ValueError("No HDA widget nodes ('Node 0x..') found in input; is this an ALSA codec dump?")
+
     return build_profile(meta, nodes)
 
 
-def find_dac_for_pin(pin: NodeInfo, nodes: Dict[int, NodeInfo], prefer_unused: set) -> Tuple[int, int]:
+def find_dac_for_pin(pin: NodeInfo, nodes: Dict[int, NodeInfo], used_dacs: set) -> Tuple[int, int]:
     """Return (dacNid, connIndex) for a given output Pin Complex."""
-    # Prefer the active connection if it's an Audio Output, else pick an unused Audio Output
+    # Direct 1-hop: Pin -> Audio Output
     candidates: List[Tuple[int, int, int]] = []  # (score, dac_nid, conn_idx)
     for idx, conn_nid in enumerate(pin.connections):
         n = nodes.get(conn_nid)
@@ -235,59 +284,75 @@ def find_dac_for_pin(pin: NodeInfo, nodes: Dict[int, NodeInfo], prefer_unused: s
             score = 0
             if idx == pin.active_conn_idx:
                 score += 2
-            if conn_nid not in prefer_unused:
+            if conn_nid not in used_dacs:
                 score += 4
             candidates.append((score, conn_nid, idx))
     if candidates:
         candidates.sort(key=lambda x: (-x[0], x[1]))
         _, dac_nid, conn_idx = candidates[0]
         return dac_nid, conn_idx
-    # 2-hop through Mixer / Selector
+
+    # 2-hop through Mixer / Selector (prefer unused DAC first, then active_conn_idx)
+    hop2: List[Tuple[int, int, int]] = []
     for idx, conn_nid in enumerate(pin.connections):
         mid = nodes.get(conn_nid)
         if mid and mid.kind in ("Audio Mixer", "Audio Selector"):
             for m_conn in mid.connections:
                 n = nodes.get(m_conn)
                 if n and n.kind == "Audio Output":
-                    return m_conn, idx
+                    score = 0
+                    if idx == pin.active_conn_idx:
+                        score += 2
+                    if m_conn not in used_dacs:
+                        score += 4
+                    hop2.append((score, m_conn, idx))
+    if hop2:
+        hop2.sort(key=lambda x: (-x[0], x[1]))
+        _, dac_nid, conn_idx = hop2[0]
+        return dac_nid, conn_idx
     return 0, 0
 
 
 def find_adc_for_pin(pin_nid: int, nodes: Dict[int, NodeInfo],
                      used_adcs: set) -> Tuple[int, int, int, int]:
     """Return (adcNid, mixerOrSelNid, connIndexInMixer, connIndexOnAdc) tracing
-    upward from an input Pin."""
-    # Direct connection: ADC -> Pin
+    upward from an input Pin.
+
+    Matches HDACore::buildGenericProfile():
+    - Prefer an ADC not already claimed by another mic (so dual-mic simultaneous
+      capture never collides on the same ADC), breaking ties strictly by ascending
+      NID order (no bias for Mixer over Selector).
+    - Fall back to the lowest-NID reachable ADC on single-ADC codecs.
+    """
+    fallback: Optional[Tuple[int, int, int, int]] = None
+
+    # 1-hop direct: ADC -> Pin
     for nid, n in sorted(nodes.items()):
         if n.kind == "Audio Input" and pin_nid in n.connections:
             idx = n.connections.index(pin_nid)
-            return nid, 0, idx, idx
-    # 2-hop: ADC -> Mixer/Selector -> Pin.
-    #
-    # Deterministic: first match in ascending NID order, exactly like the
-    # runtime resolver in HDACore::buildGenericProfile, so a generated profile
-    # and the generic fallback can never disagree.
-    #
-    # Do NOT reintroduce the old scoring (used_adcs +10, "Audio Mixer" +2 vs
-    # "Audio Selector" +1). It preferred spreading the two mics over one ADC
-    # each, which on ALC257 gave the internal mic ADC 0x08 / mixer 0x23 and
-    # pushed the headset mic onto ADC 0x09 / mixer 0x22 - a path the hardware
-    # never uses, so the headset mic recorded pure silence. `used_adcs` is kept
-    # in the signature only so call sites stay stable; hardware topology wins
-    # over "one ADC per mic".
-    del used_adcs
+            hit = (nid, 0, idx, idx)
+            if nid not in used_adcs:
+                return hit
+            if fallback is None:
+                fallback = hit
+
+    # 2-hop: ADC -> Mixer/Selector -> Pin (strict ascending NID order)
     for nid, n in sorted(nodes.items()):
         if n.kind != "Audio Input":
             continue
         for adc_idx, mid_nid in enumerate(n.connections):
             mid = nodes.get(mid_nid)
             if mid and mid.kind in ("Audio Mixer", "Audio Selector") and pin_nid in mid.connections:
-                return nid, mid_nid, mid.connections.index(pin_nid), adc_idx
-    return 0, 0, 0, 0
+                hit = (nid, mid_nid, mid.connections.index(pin_nid), adc_idx)
+                if nid not in used_adcs:
+                    return hit
+                if fallback is None:
+                    fallback = hit
+
+    return fallback if fallback is not None else (0, 0, 0, 0)
 
 
 def build_profile(meta: dict, nodes: Dict[int, NodeInfo]) -> dict:
-    # Identify active analog output pins: Speaker (dev=1) and Headphone (dev=2)
     speaker_pin: Optional[NodeInfo] = None
     hp_pin: Optional[NodeInfo] = None
     int_mic_pin: Optional[NodeInfo] = None
@@ -345,51 +410,62 @@ def build_profile(meta: dict, nodes: Dict[int, NodeInfo]) -> dict:
         n = nodes.get(nid)
         if not n:
             return {"offset": 0, "nsteps": 0, "stepSize": 0, "canMute": False}
-        return {
-            "offset": n.amp_out_ofs,
-            "nsteps": n.amp_out_nsteps,
-            "stepSize": n.amp_out_stepsize,
-            "canMute": n.amp_out_mute,
-        }
-
-    def dac_rates(nid: int) -> int:
-        n = nodes.get(nid)
-        if n and n.pcm_rates:
-            return n.pcm_rates
-        return meta["defaultPcmRates"]
-
-    def dac_bits(nid: int) -> int:
-        n = nodes.get(nid)
-        if n and n.pcm_bits:
-            return n.pcm_bits
-        return meta["defaultPcmBits"]
+        if n.has_amp_out_caps:
+            return {
+                "offset": n.amp_out_ofs,
+                "nsteps": n.amp_out_nsteps,
+                "stepSize": n.amp_out_stepsize,
+                "canMute": n.amp_out_mute,
+            }
+        # Inherit AFG default Amp-Out caps if widget has Out-Amp (wcaps bit 2) without override
+        if n.wcaps & (1 << 2):
+            return dict(meta["defaultAmpOut"])
+        return {"offset": 0, "nsteps": 0, "stepSize": 0, "canMute": False}
 
     def adc_amp(nid: int) -> dict:
         n = nodes.get(nid)
         if not n:
             return {"offset": 0, "nsteps": 0, "stepSize": 0, "canMute": False}
-        return {
-            "offset": n.amp_in_ofs,
-            "nsteps": n.amp_in_nsteps,
-            "stepSize": n.amp_in_stepsize,
-            "canMute": n.amp_in_mute,
-        }
+        if n.has_amp_in_caps:
+            return {
+                "offset": n.amp_in_ofs,
+                "nsteps": n.amp_in_nsteps,
+                "stepSize": n.amp_in_stepsize,
+                "canMute": n.amp_in_mute,
+            }
+        # Inherit AFG default Amp-In caps if widget has In-Amp (wcaps bit 1) without override
+        if n.wcaps & (1 << 1):
+            return dict(meta["defaultAmpIn"])
+        return {"offset": 0, "nsteps": 0, "stepSize": 0, "canMute": False}
 
-    # Output PCM caps = intersection of speaker & HP DAC caps if both exist
-    out_rates = dac_rates(spk_dac_nid) if spk_dac_nid else meta["defaultPcmRates"]
-    out_bits = dac_bits(spk_dac_nid) if spk_dac_nid else meta["defaultPcmBits"]
-    if hp_dac_nid:
-        hp_r = dac_rates(hp_dac_nid)
-        if out_rates & hp_r:
-            out_rates &= hp_r
-        hp_b = dac_bits(hp_dac_nid)
-        if out_bits & hp_b:
-            out_bits &= hp_b
+    def node_rates(nid: int) -> int:
+        n = nodes.get(nid)
+        if n and n.pcm_rates:
+            return n.pcm_rates
+        return meta["defaultPcmRates"]
 
-    in_rates = dac_rates(imic_adc or emic_adc) if (imic_adc or emic_adc) else meta["defaultPcmRates"]
-    in_bits = dac_bits(imic_adc or emic_adc) if (imic_adc or emic_adc) else meta["defaultPcmBits"]
+    def node_bits(nid: int) -> int:
+        n = nodes.get(nid)
+        if n and n.pcm_bits:
+            return n.pcm_bits
+        return meta["defaultPcmBits"]
 
-    profile = {
+    def intersect_caps(nid_a: int, nid_b: int, getter, fallback: int) -> int:
+        if nid_a and nid_b:
+            a, b = getter(nid_a), getter(nid_b)
+            return (a & b) if (a & b) else a
+        if nid_a:
+            return getter(nid_a)
+        if nid_b:
+            return getter(nid_b)
+        return fallback
+
+    out_rates = intersect_caps(spk_dac_nid, hp_dac_nid, node_rates, meta["defaultPcmRates"])
+    out_bits = intersect_caps(spk_dac_nid, hp_dac_nid, node_bits, meta["defaultPcmBits"])
+    in_rates = intersect_caps(imic_adc, emic_adc, node_rates, meta["defaultPcmRates"])
+    in_bits = intersect_caps(imic_adc, emic_adc, node_bits, meta["defaultPcmBits"])
+
+    return {
         "name": meta["name"],
         "vendorId": meta["vendorId"],
         "subsystemId": meta["subsystemId"],
@@ -442,18 +518,16 @@ def build_profile(meta: dict, nodes: Dict[int, NodeInfo]) -> dict:
         },
         "initVerbs": [],
     }
-    return profile
 
 
 def format_inc(profiles: List[dict]) -> str:
     lines = [
         "// Auto-generated by Tools/codec2kext.py - DO NOT EDIT BY HAND unless customizing directly.",
-        "// To add your own laptop/codec: run `python3 Tools/codec2kext.py your_dump.txt -o OpenHDA/Generated/CodecProfiles.inc`",
-        "// or edit a JSON profile in Tools/profiles/ and regenerate.",
+        "// To add your own laptop/codec: run `python3 Tools/codec2kext.py your_dump.txt`",
+        "// or edit a JSON profile in Tools/profiles/ and run with `--merge`.",
         "",
     ]
 
-    # Emit per-profile initVerb arrays first (only when non-empty)
     verb_var_names: List[str] = []
     for idx, p in enumerate(profiles):
         verbs = p.get("initVerbs", [])
@@ -524,26 +598,64 @@ def format_inc(profiles: List[dict]) -> str:
     return "\n".join(lines)
 
 
+def print_summary(p: dict) -> None:
+    spk = p["output"]["speaker"]
+    hp = p["output"]["headphone"]
+    imic = p["input"]["internalMic"]
+    emic = p["input"]["externalMic"]
+    print(f"[codec2kext] {p['name']}  Vendor=0x{p['vendorId']:08X}  Subsys=0x{p['subsystemId']:08X}  AFG=0x{p['afgNid']:02X}")
+    print(f"  Speaker     : DAC 0x{spk['dacNid']:02X} -> Pin 0x{spk['pinNid']:02X} (idx={spk['connIndex']}, EAPD={spk['useEapd']})")
+    print(f"  Headphone   : DAC 0x{hp['dacNid']:02X} -> Pin 0x{hp['pinNid']:02X} (idx={hp['connIndex']}, EAPD={hp['useEapd']})")
+    print(f"  InternalMic : Pin 0x{imic['pinNid']:02X} -> Mix/Sel 0x{imic['mixerNid']:02X}[{imic['connIndex']}] -> ADC 0x{imic['adcNid']:02X}[{imic.get('adcConnIndex', 0)}]")
+    print(f"  ExternalMic : Pin 0x{emic['pinNid']:02X} -> Mix/Sel 0x{emic['mixerNid']:02X}[{emic['connIndex']}] -> ADC 0x{emic['adcNid']:02X}[{emic.get('adcConnIndex', 0)}]")
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate OpenHDA static CodecProfiles.inc from ALSA codec dumps or JSON profiles.")
-    ap.add_argument("inputs", nargs="+", help="Codec dump (.txt / .docx) or JSON profile (.json) files")
-    ap.add_argument("-o", "--output", required=True, help="Output .inc path (e.g. OpenHDA/Generated/CodecProfiles.inc)")
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    default_out = os.path.join(repo_root, "OpenHDA", "Generated", "CodecProfiles.inc")
+    default_profiles_dir = os.path.join(repo_root, "Tools", "profiles")
+
+    ap = argparse.ArgumentParser(
+        description="One-click generator for OpenHDA/Generated/CodecProfiles.inc from ALSA codec dumps (.txt/.docx/.rtf) or JSON profiles."
+    )
+    ap.add_argument("inputs", nargs="+", help="Codec dump (.txt / codec#0 / .docx / .rtf) or JSON profile (.json) files")
+    ap.add_argument("-o", "--output", default=default_out, help=f"Output .inc path (default: {default_out})")
     ap.add_argument("--export-json", default=None, help="Optional directory to export editable JSON profiles")
+    ap.add_argument(
+        "--merge",
+        action="store_true",
+        help="Merge with existing JSON profiles in Tools/profiles/ (deduplicating by vendorId+subsystemId)",
+    )
     args = ap.parse_args()
 
-    profiles: List[dict] = []
+    profiles_by_key: Dict[Tuple[int, int], dict] = {}
+    order: List[Tuple[int, int]] = []
+
+    def add_profile(p: dict) -> None:
+        key = (int(p["vendorId"]), int(p["subsystemId"]))
+        if key not in profiles_by_key:
+            order.append(key)
+        profiles_by_key[key] = p
+
+    if args.merge and os.path.isdir(default_profiles_dir):
+        for jpath in sorted(glob.glob(os.path.join(default_profiles_dir, "*.json"))):
+            with open(jpath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for item in (data if isinstance(data, list) else [data]):
+                add_profile(item)
+
     for path in args.inputs:
         if path.lower().endswith(".json"):
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, list):
-                profiles.extend(data)
-            else:
-                profiles.append(data)
+            for item in (data if isinstance(data, list) else [data]):
+                add_profile(item)
+                print_summary(item)
         else:
             text = read_input_text(path)
             p = parse_codec_dump(text)
-            profiles.append(p)
+            add_profile(p)
+            print_summary(p)
             if args.export_json:
                 os.makedirs(args.export_json, exist_ok=True)
                 slug = re.sub(r"[^a-zA-Z0-9]+", "_", p["name"]).strip("_").lower()
@@ -552,6 +664,7 @@ def main() -> int:
                     json.dump(p, jf, indent=2)
                 print(f"[codec2kext] exported JSON: {jpath}")
 
+    profiles = [profiles_by_key[k] for k in order]
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     inc_text = format_inc(profiles)
     with open(args.output, "w", encoding="utf-8") as f:

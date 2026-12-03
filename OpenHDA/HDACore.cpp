@@ -806,13 +806,18 @@ void HDACore::formatCodecDiag(char *buf, size_t len) const {
 void HDACore::formatMicDiag(char *buf, size_t len) const {
     if (!mTransport || !buf || len == 0) return;
 
-    // GET_AMP_GAIN_MUTE payload mirrors the SET layout: bit 14 selects the
-    // input amp, bits 11:8 the index (mixer input), bit 0 the right channel.
+    // Intel HDA Spec §7.3.3.7 GET_AMP_GAIN_MUTE: bit 15=0 (Input), bit 13=1 (Left), bits 3:0=index.
     auto ampGet = [&](uint8_t nid, uint8_t idx) -> uint32_t {
         if (!nid) return 0xFFu;
         uint32_t v = 0;
         mTransport->sendVerb(mCad, nid, HDA_VERB_GET_AMP_GAIN_MUTE,
-                             static_cast<uint16_t>((static_cast<uint16_t>(idx & 0x0Fu) << 8) | 0x4000u), &v);
+                             static_cast<uint16_t>(0x2000u | (idx & 0x0Fu)), &v);
+        return v & 0xFFu;
+    };
+    auto strmGet = [&](uint8_t nid) -> uint32_t {
+        if (!nid) return 0xFFu;
+        uint32_t v = 0;
+        mTransport->sendVerb(mCad, nid, 0xF06, 0, &v);
         return v & 0xFFu;
     };
     auto selGet = [&](uint8_t nid) -> uint32_t {
@@ -832,13 +837,11 @@ void HDACore::formatMicDiag(char *buf, size_t len) const {
     const uint16_t c06 = isRealtekComboCodec() ? readCoef(0x06) : 0u;
 
     snprintf(buf, len,
-             "EMIC pin=0x%02X adc=0x%02X mix=0x%02X idx=%u asel=%u ctl=0x%02X pinSteps=%u pinAmp=%u adcAmp=%u mixAmp=%u vol=%u c06=0x%04X "
-             "| IMIC pin=0x%02X adc=0x%02X mix=0x%02X idx=%u asel=%u adcAmp=%u vol=%u",
-             e.pinNid, e.adcNid, e.mixerNid, e.connIndex, selGet(e.adcNid), eCtl & 0xFFu,
-             ePinSteps, ampGet(e.pinNid, 0), ampGet(e.adcNid, 0), ampGet(e.mixerNid, e.connIndex),
-             mExtMicVolL, c06,
-             i.pinNid, i.adcNid, i.mixerNid, i.connIndex, selGet(i.adcNid),
-             ampGet(i.adcNid, 0), mIntMicVolL);
+             "EMIC pin=0x%02X adc=0x%02X(strm=0x%02X) mix=0x%02X[%u]=0x%02X ctl=0x%02X pinAmp=0x%02X adcAmp=0x%02X c06=0x%04X "
+             "| IMIC pin=0x%02X adc=0x%02X(strm=0x%02X) sel=0x%02X[%u] adcAmp=0x%02X",
+             e.pinNid, e.adcNid, strmGet(e.adcNid), e.mixerNid, e.connIndex, ampGet(e.mixerNid, e.connIndex),
+             eCtl & 0xFFu, ampGet(e.pinNid, 0), ampGet(e.adcNid, 0), c06,
+             i.pinNid, i.adcNid, strmGet(i.adcNid), i.mixerNid, selGet(i.mixerNid), ampGet(i.adcNid, 0));
 }
 
 void HDACore::dumpHardwareState() const {

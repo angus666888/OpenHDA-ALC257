@@ -171,15 +171,7 @@ bool EngineImpl::createAudioStream() {
     }
 
     const auto &prof = mCore->profile();
-    // Capture is capped at 96 kHz. The codec advertises 192 kHz for its ADCs,
-    // and CoreAudio happily opened the internal mic at 192 kHz, but that only
-    // buys DMA bandwidth (a 4096-frame ring drops from 85 ms to 21 ms) with no
-    // benefit for a laptop voice mic. 44.1/48/96 keep a comfortable margin.
-    const uint16_t inRatesCapped = static_cast<uint16_t>(
-        prof.inPcmRates & (HDA_RATE_BIT_44100 | HDA_RATE_BIT_48000 | HDA_RATE_BIT_96000));
-    const uint16_t ratesMask = isInput()
-        ? (inRatesCapped ? inRatesCapped : static_cast<uint16_t>(HDA_RATE_BIT_48000))
-        : prof.outPcmRates;
+    const uint16_t ratesMask = isInput() ? prof.inPcmRates : prof.outPcmRates;
     const uint16_t bitsMask  = isInput() ? prof.inPcmBits  : prof.outPcmBits;
     const bool use24 = (bitsMask & HDA_BITS_24) != 0;
     mBitDepth      = use24 ? 24 : 16;
@@ -324,6 +316,16 @@ IOReturn EngineImpl::performAudioEngineStart() {
     if (mDma.ringVirt) bzero(mDma.ringVirt, mDma.activeBytes);
     if (mMixBuf)       bzero(mMixBuf, mMixBytes);
     __asm__ volatile("sfence" ::: "memory");
+
+    // Re-bind converter streamTag & format before starting DMA: performAudioEngineStop()
+    // detaches input ADCs (streamId=0) to avoid SDI contention, so starting without re-binding
+    // left both Internal Mic (0x07) and External Mic (0x08) permanently detached at stream=0!
+    const uint16_t fmtWord = hdaMakeStreamFormat(mSampleRate, mBitDepth, kNumChannels);
+    if (isInput()) {
+        mCore->configureInputPathStream(isExternal(), mDma.streamTag, fmtWord);
+    } else {
+        mCore->configureOutputPathStream(isExternal(), mDma.streamTag, fmtWord);
+    }
 
     // Match AppleHDAEngine::performAudioEngineStart: start DMA and wait for LPIB advance before initial timestamp
     mTransport->startStream(mDma);
@@ -595,12 +597,12 @@ void EngineImpl::handleBufferWrapInterrupt() {
     clock_get_uptime(&nowAbs);
     const UInt32 curFrame = getCurrentSampleFrame();
     uint64_t wrapAbs = nowAbs;
-    // The IOC bit is only set on the last BDL entry, so this interrupt means the
-    // wrap has already happened and LPIB has advanced curFrame frames past it.
-    // Always back-date the timestamp by that amount; the old <= N/4 gate left a
-    // late interrupt (busy workloop) with an error of up to a full buffer, which
-    // CoreAudio sees as a position jump and turns into an audible stall.
-    if (curFrame > 0 && mSampleRate > 0) {
+    // On Intel HDA output streams, DMA prefetches into the FIFO ahead of the link,
+    // so IOC on the last BDL entry can fire while LPIB is still a few dozen frames
+    // before frame 0 (e.g. curFrame = 4052 out of 4096). Back-dating by curFrame in
+    // that case jumps wrapAbs backward by ~84 ms. Only back-date when LPIB has
+    // already crossed 0 into the first half of the ring (curFrame <= N/2).
+    if (curFrame > 0 && curFrame <= (kNumSampleFramesPerBuffer / 2) && mSampleRate > 0) {
         const uint64_t deltaNs = (static_cast<uint64_t>(curFrame) * 1000000000ULL) / static_cast<uint64_t>(mSampleRate);
         uint64_t deltaAbs = 0;
         nanoseconds_to_absolutetime(deltaNs, &deltaAbs);

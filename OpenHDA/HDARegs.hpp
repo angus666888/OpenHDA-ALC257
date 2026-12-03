@@ -180,19 +180,26 @@ static inline uint32_t hdaMakeVerb(uint8_t cad, uint8_t nid, uint32_t verb, uint
 
 // Encode HDA 16-bit Stream Format word (SDnFMT / Converter Format)
 //
-// Field layout (HDA spec 3.7.1):
-//   bits 15:14  format type   00 = PCM
-//   bits 13:11  divisor       0 = /1, 1 = /2, 2 = /3, 3 = /4 ...
-//   bits 10:8   sample rate   0=48k 1=44.1k 2=96k 3=88.2k 4=192k 5=176.4k 6=384k 7=352.8k
-//   bits  6:4   sample size   1=16 2=20 3=24 4=32
+// PCM field layout (HDA spec 3.7.1):
+//   bits 15:14  format type    00 = PCM
+//   bits 13:11  divisor        number of divisions, 0 = /1
+//   bits 10:8   sample rate    0=48k 1=44.1k 2=96k 3=88.2k 4=192k 5=176.4k
+//   bits  7:4   sample size    1=16 2=20 3=24 4=32
 //   bits  3:0   channels - 1
 //
-// The earlier version shifted base/mult/div into the format-type and reserved
-// bits ((base<<14)|(mult<<11)|(div<<8)). Only 48 kHz survived that: base and
-// mult were both 0, so the word came out as a valid 48 kHz descriptor. Any
-// other rate produced garbage - 192 kHz became 0x1831, whose bits 12:11 are
-// reserved-for-PCM, and the codec rejected it outright. CoreAudio opens the
-// internal microphone at 192 kHz, so that mic captured nothing at all.
+// Sanity check against known-good words: 48k/16/2ch = 0x0011 and
+// 48k/24/2ch = 0x0031, which is the value the output engines actually
+// reported (FMT=0x0031) while audio played correctly. 44.1k/24/2ch = 0x0131,
+// 192k/24/2ch = 0x0431.
+//
+// Do NOT go back to shifting base/mult/div into bits 15:8
+// ((base<<14)|(mult<<11)|(div<<8)). That layout is wrong for PCM: 48 kHz
+// happened to survive because base, mult and div are all zero there, so the
+// word came out as the valid 0x0031. Every other rate produced garbage --
+// 192 kHz became 0x1831, whose bits 12:11 are reserved for PCM, and the codec
+// rejected the format outright, so the internal microphone (which CoreAudio
+// opens at 192 kHz) captured pure silence. 44.1 kHz became 0x4031, i.e. format
+// type 01 = AC'97, not PCM.
 static inline uint16_t hdaMakeStreamFormat(uint32_t sampleRate, uint8_t bitDepth, uint8_t channels) {
     uint16_t rate = 0;
     switch (sampleRate) {
