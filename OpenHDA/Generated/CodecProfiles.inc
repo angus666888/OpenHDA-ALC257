@@ -17,13 +17,24 @@ static const HDACodecProfile kBuiltinCodecProfiles[] = {
             0x03u, 0x21u, 1u, 0xC0u,
             true, true, 0x01u, { 0x57, 0x57, 0x02, false }
         },
+        // Capture paths must match the AppleALC pathmap that is known to work on
+        // this machine (Y7000P-2020H, 17AA:3875):
+        //   internal mic 0x12 -> selector 0x24 -> ADC 0x07
+        //   headset mic  0x19 -> mixer 0x23 (input 1) -> ADC 0x08
+        // The generator used to emit 0x19 -> mixer 0x22 -> ADC 0x09 because its
+        // ADC picker preferred "an ADC not yet used by the other mic" (+10) and
+        // "Audio Mixer over Audio Selector" (+2 vs +1); see find_adc_for_pin().
+        // That 0x22/0x09 path never produces audio, so the headset mic recorded
+        // pure silence. Keep this in sync with the generator output.
         /* internalMic   */ {
-            0x08u, 0x23u, 0x12u, 5u,
-            0x20u, 0x00u, { 0x17, 0x3F, 0x02, true }
+            0x07u, 0x24u, 0x12u, 0u,
+            0x20u, 0x00u, { 0x17, 0x3F, 0x02, true },
+            0u   /* adcConnIndex: ADC -> node 0x24 */
         },
         /* externalMic   */ {
-            0x09u, 0x22u, 0x19u, 1u,
-            0x24u, 0x02u, { 0x17, 0x3F, 0x02, true }
+            0x08u, 0x23u, 0x19u, 1u,
+            0x24u, 0x02u, { 0x17, 0x3F, 0x02, true },
+            0u   /* adcConnIndex: ADC -> node 0x23 */
         },
         /* outPcmRates   */ 0x0060u,
         /* outPcmBits    */ 0x000Eu,

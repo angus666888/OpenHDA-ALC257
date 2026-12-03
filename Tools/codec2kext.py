@@ -253,26 +253,37 @@ def find_dac_for_pin(pin: NodeInfo, nodes: Dict[int, NodeInfo], prefer_unused: s
     return 0, 0
 
 
-def find_adc_for_pin(pin_nid: int, nodes: Dict[int, NodeInfo], used_adcs: set) -> Tuple[int, int, int]:
-    """Return (adcNid, mixerOrSelNid, connIndexInMixer) tracing upward from an input Pin."""
+def find_adc_for_pin(pin_nid: int, nodes: Dict[int, NodeInfo],
+                     used_adcs: set) -> Tuple[int, int, int, int]:
+    """Return (adcNid, mixerOrSelNid, connIndexInMixer, connIndexOnAdc) tracing
+    upward from an input Pin."""
     # Direct connection: ADC -> Pin
     for nid, n in sorted(nodes.items()):
-        if n.kind == "Audio Input" and pin_nid in n.connections and nid not in used_adcs:
-            return nid, 0, n.connections.index(pin_nid)
-    # 2-hop: ADC -> Mixer/Selector -> Pin
-    best = None
+        if n.kind == "Audio Input" and pin_nid in n.connections:
+            idx = n.connections.index(pin_nid)
+            return nid, 0, idx, idx
+    # 2-hop: ADC -> Mixer/Selector -> Pin.
+    #
+    # Deterministic: first match in ascending NID order, exactly like the
+    # runtime resolver in HDACore::buildGenericProfile, so a generated profile
+    # and the generic fallback can never disagree.
+    #
+    # Do NOT reintroduce the old scoring (used_adcs +10, "Audio Mixer" +2 vs
+    # "Audio Selector" +1). It preferred spreading the two mics over one ADC
+    # each, which on ALC257 gave the internal mic ADC 0x08 / mixer 0x23 and
+    # pushed the headset mic onto ADC 0x09 / mixer 0x22 - a path the hardware
+    # never uses, so the headset mic recorded pure silence. `used_adcs` is kept
+    # in the signature only so call sites stay stable; hardware topology wins
+    # over "one ADC per mic".
+    del used_adcs
     for nid, n in sorted(nodes.items()):
-        if n.kind == "Audio Input":
-            for mid_nid in n.connections:
-                mid = nodes.get(mid_nid)
-                if mid and mid.kind in ("Audio Mixer", "Audio Selector") and pin_nid in mid.connections:
-                    idx = mid.connections.index(pin_nid)
-                    score = (0 if nid in used_adcs else 10) + (2 if mid.kind == "Audio Mixer" else 1)
-                    if best is None or score > best[0]:
-                        best = (score, nid, mid_nid, idx)
-    if best:
-        return best[1], best[2], best[3]
-    return 0, 0, 0
+        if n.kind != "Audio Input":
+            continue
+        for adc_idx, mid_nid in enumerate(n.connections):
+            mid = nodes.get(mid_nid)
+            if mid and mid.kind in ("Audio Mixer", "Audio Selector") and pin_nid in mid.connections:
+                return nid, mid_nid, mid.connections.index(pin_nid), adc_idx
+    return 0, 0, 0, 0
 
 
 def build_profile(meta: dict, nodes: Dict[int, NodeInfo]) -> dict:
@@ -318,15 +329,15 @@ def build_profile(meta: dict, nodes: Dict[int, NodeInfo]) -> dict:
             used_dacs.add(hp_dac_nid)
 
     used_adcs = set()
-    imic_adc, imic_mix, imic_idx = (0, 0, 0)
+    imic_adc, imic_mix, imic_idx, imic_adc_idx = (0, 0, 0, 0)
     if int_mic_pin:
-        imic_adc, imic_mix, imic_idx = find_adc_for_pin(int_mic_pin.nid, nodes, used_adcs)
+        imic_adc, imic_mix, imic_idx, imic_adc_idx = find_adc_for_pin(int_mic_pin.nid, nodes, used_adcs)
         if imic_adc:
             used_adcs.add(imic_adc)
 
-    emic_adc, emic_mix, emic_idx = (0, 0, 0)
+    emic_adc, emic_mix, emic_idx, emic_adc_idx = (0, 0, 0, 0)
     if ext_mic_pin:
-        emic_adc, emic_mix, emic_idx = find_adc_for_pin(ext_mic_pin.nid, nodes, used_adcs)
+        emic_adc, emic_mix, emic_idx, emic_adc_idx = find_adc_for_pin(ext_mic_pin.nid, nodes, used_adcs)
         if emic_adc:
             used_adcs.add(emic_adc)
 
@@ -414,6 +425,7 @@ def build_profile(meta: dict, nodes: Dict[int, NodeInfo]) -> dict:
                 "connIndex": imic_idx,
                 "pinCtl": 0x20,  # PIN_IN
                 "amp": adc_amp(imic_adc),
+                "adcConnIndex": imic_adc_idx,
             },
             "externalMic": {
                 "adcNid": emic_adc,
@@ -423,6 +435,7 @@ def build_profile(meta: dict, nodes: Dict[int, NodeInfo]) -> dict:
                 "pinCtl": 0x24,  # PIN_IN | VREF_80
                 "unsolTag": (ext_mic_pin.unsol_tag if (ext_mic_pin and ext_mic_pin.unsol_tag) else 0x02) if ext_mic_pin else 0,
                 "amp": adc_amp(emic_adc),
+                "adcConnIndex": emic_adc_idx,
             },
             "pcmRatesMask": in_rates,
             "pcmBitsMask": in_bits,
@@ -488,11 +501,13 @@ def format_inc(profiles: List[dict]) -> str:
         lines.append("        },")
         lines.append("        /* internalMic   */ {")
         lines.append(f"            0x{imic['adcNid']:02X}u, 0x{imic['mixerNid']:02X}u, 0x{imic['pinNid']:02X}u, {imic['connIndex']}u,")
-        lines.append(f"            0x{imic['pinCtl']:02X}u, 0x00u, {fmt_amp(imic['amp'])}")
+        lines.append(f"            0x{imic['pinCtl']:02X}u, 0x00u, {fmt_amp(imic['amp'])},")
+        lines.append(f"            {imic.get('adcConnIndex', 0)}u   /* adcConnIndex: ADC -> {('node 0x%02X' % imic['mixerNid']) if imic['mixerNid'] else 'pin'} */")
         lines.append("        },")
         lines.append("        /* externalMic   */ {")
         lines.append(f"            0x{emic['adcNid']:02X}u, 0x{emic['mixerNid']:02X}u, 0x{emic['pinNid']:02X}u, {emic['connIndex']}u,")
-        lines.append(f"            0x{emic['pinCtl']:02X}u, 0x{emic.get('unsolTag', 0):02X}u, {fmt_amp(emic['amp'])}")
+        lines.append(f"            0x{emic['pinCtl']:02X}u, 0x{emic.get('unsolTag', 0):02X}u, {fmt_amp(emic['amp'])},")
+        lines.append(f"            {emic.get('adcConnIndex', 0)}u   /* adcConnIndex: ADC -> {('node 0x%02X' % emic['mixerNid']) if emic['mixerNid'] else 'pin'} */")
         lines.append("        },")
         lines.append(f"        /* outPcmRates   */ 0x{out['pcmRatesMask']:04X}u,")
         lines.append(f"        /* outPcmBits    */ 0x{out['pcmBitsMask']:04X}u,")

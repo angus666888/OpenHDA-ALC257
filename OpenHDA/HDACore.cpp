@@ -177,14 +177,17 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
         return 0;
     };
 
-    auto resolveAdc = [&](uint8_t pinNid, uint8_t avoidAdc, uint8_t &outMix, uint8_t &outIdx) -> uint8_t {
+    auto resolveAdc = [&](uint8_t pinNid, uint8_t avoidAdc, uint8_t &outMix, uint8_t &outIdx,
+                          uint8_t &outAdcIdx) -> uint8_t {
         outMix = 0;
         outIdx = 0;
+        outAdcIdx = 0;
         for (uint8_t i = 0; i < nodeCount; ++i) {
             if (nodes[i].type != HDA_WIDGET_AUD_IN || nodes[i].nid == avoidAdc) continue;
             for (uint8_t c = 0; c < nodes[i].connCount; ++c) {
                 if (nodes[i].conns[c] == pinNid) {
                     outIdx = c;
+                    outAdcIdx = c;
                     return nodes[i].nid;
                 }
                 const MiniNode *mid = findNode(nodes[i].conns[c]);
@@ -193,6 +196,7 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
                         if (mid->conns[m] == pinNid) {
                             outMix = mid->nid;
                             outIdx = m;
+                            outAdcIdx = c;   // selector position of the mixer on the ADC
                             return nodes[i].nid;
                         }
                     }
@@ -246,24 +250,26 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
         } else if (dev == 0x0A) {
             const bool isInternal = (connectivity == 2 || loc == 1);
             if (isInternal && mProfile.internalMic.pinNid == 0) {
-                uint8_t mix = 0, idx = 0;
-                const uint8_t adc = resolveAdc(mn.nid, 0, mix, idx);
+                uint8_t mix = 0, idx = 0, adcIdx = 0;
+                const uint8_t adc = resolveAdc(mn.nid, 0, mix, idx, adcIdx);
                 if (adc) {
                     mProfile.internalMic.adcNid    = adc;
                     mProfile.internalMic.mixerNid  = mix;
                     mProfile.internalMic.pinNid    = mn.nid;
                     mProfile.internalMic.connIndex = idx;
+                    mProfile.internalMic.adcConnIndex = adcIdx;
                     mProfile.internalMic.pinCtl    = HDA_PIN_CTL_IN_EN;
                     mProfile.internalMic.amp       = decodeAmpCaps(readParam(adc, HDA_PARAM_AMP_IN_CAP));
                 }
             } else if (!isInternal && mProfile.externalMic.pinNid == 0) {
-                uint8_t mix = 0, idx = 0;
-                const uint8_t adc = resolveAdc(mn.nid, mProfile.internalMic.adcNid, mix, idx);
+                uint8_t mix = 0, idx = 0, adcIdx = 0;
+                const uint8_t adc = resolveAdc(mn.nid, mProfile.internalMic.adcNid, mix, idx, adcIdx);
                 if (adc) {
                     mProfile.externalMic.adcNid    = adc;
                     mProfile.externalMic.mixerNid  = mix;
                     mProfile.externalMic.pinNid    = mn.nid;
                     mProfile.externalMic.connIndex = idx;
+                    mProfile.externalMic.adcConnIndex = adcIdx;
                     mProfile.externalMic.pinCtl    = HDA_PIN_CTL_IN_EN | HDA_PIN_CTL_VREF_80;
                     mProfile.externalMic.unsolTag  = 0x02;
                     mProfile.externalMic.amp       = decodeAmpCaps(readParam(adc, HDA_PARAM_AMP_IN_CAP));
@@ -332,10 +338,11 @@ bool HDACore::probe(HDAOpenTransport *transport, uint8_t cad, bool forceGeneric)
 
     const uint8_t intOfs = (mProfile.internalMic.amp.nsteps && mProfile.internalMic.amp.offset <= mProfile.internalMic.amp.nsteps)
                                ? mProfile.internalMic.amp.offset : 0x17u;
-    const uint8_t extOfs = (mProfile.externalMic.amp.nsteps && mProfile.externalMic.amp.offset <= mProfile.externalMic.amp.nsteps)
-                               ? mProfile.externalMic.amp.offset : 0x17u;
     const uint8_t defInt = (intOfs >= 8u) ? static_cast<uint8_t>(intOfs - 8u) : intOfs; // -6 dB for ultra-low floor noise
-    const uint8_t defExt = static_cast<uint8_t>((extOfs + 8u <= mProfile.externalMic.amp.nsteps) ? (extOfs + 8u) : extOfs);
+    // Headset mics are far quieter than the internal array: offset+8 left the
+    // external mic at ~-49 dBFS and users hear "no sound". Start it at 75 %.
+    const uint8_t extMax = mProfile.externalMic.amp.nsteps ? mProfile.externalMic.amp.nsteps : 0x57u;
+    const uint8_t defExt = static_cast<uint8_t>((extMax * 3u) / 4u);
     mIntMicVolL = mIntMicVolR = defInt;
     mExtMicVolL = mExtMicVolR = defExt;
 
@@ -419,58 +426,46 @@ void HDACore::runComboJackDetect() {
         mTransport->sendVerb(mCad, mProfile.externalMic.pinNid, HDA_VERB_SET_PIN_WIDGET_CTL, 0x24);
     }
 
-    int uajMode = 0; // 0 = native ALC257 hardware Auto-UAJ, 1 = manual CTIA, 2 = manual OMTP, 3 = write 0x45=0x5089
+    // 0 = manual probe (ComboJack algorithm, default), 1 = force CTIA,
+    // 2 = force OMTP, 3 = let the codec's own Auto-UAJ engine decide.
+    int uajMode = 0;
     PE_parse_boot_argn("openhda_uaj", &uajMode, sizeof(uajMode));
 
-    if (mProfile.vendorId == 0x10EC0257u && uajMode == 0) {
-        IODelay(200);
-        const uint16_t c45 = readCoef(0x45);
+    if (uajMode == 3) {
+        // Native hardware Auto-UAJ. Kept as an escape hatch only: on ALC257 it
+        // reports "no mic" for 3-ring headsets that the manual probe detects
+        // correctly, which is why it is no longer the default.
+        if ((readCoef(0x45) & 0xF000u) != 0x5000u) {
+            writeCoef(0x45, 0x5089);
+            IOSleep(200);
+        } else {
+            IODelay(200);
+        }
         const uint16_t val = readCoef(0x46);
         mLastCoef46 = val;
         const uint16_t bits = static_cast<uint16_t>(val & 0x0070u);
-        const bool hwAutoUaj = ((c45 & 0xF000u) == 0x5000u);
-
         if (bits == 0x0070u) {
             mJackType      = HDAJackType::Headset_CTIA;
             mExtMicPlugged = true;
-            if (!hwAutoUaj) {
-                writeCoef(0x06, 0x6104);
-                writeCoef(0x45, 0xD489);
-            }
         } else if (bits != 0x0000u) {
             mJackType      = HDAJackType::Headset_OMTP;
             mExtMicPlugged = true;
-            if (!hwAutoUaj) {
-                writeCoef(0x06, 0x6104);
-                writeCoef(0x45, 0xE489);
-            }
         } else {
             const bool pin19 = isExternalMicPlugged();
             mJackType      = pin19 ? HDAJackType::Headset_CTIA : HDAJackType::Headphone_TRS;
             mExtMicPlugged = pin19;
-            if (pin19 && !hwAutoUaj) {
-                writeCoef(0x06, 0x6104);
-                writeCoef(0x45, 0xD489);
-            }
         }
+        writeCoef(0x06, 0x6104); // MIC2 VREF gate with HP - must follow 0x45
         return;
     }
 
-    if (uajMode == 3) {
-        writeCoef(0x45, 0x5089); // Explicit hardware Auto-UAJ
-        IOSleep(200);
-        mLastCoef46    = readCoef(0x46);
-        mJackType      = HDAJackType::Headset_CTIA;
-        mExtMicPlugged = true;
-        return;
-    }
-
-    // Legacy ALC255/256 or explicit manual override (openhda_uaj=1/2)
-    writeCoef(0x06, 0x6104);
+    // Manual probe, exactly as ComboJack does it for ALC255/256/257: force
+    // manual UAJ mode, wait for the codec to settle, then read coef 0x46 where
+    // bits 6:4 == 0x70 means CTIA.
     writeCoef(0x1B, 0x0E4B);
     writeCoef(0x45, 0xD089);
     writeCoef(0x49, 0x0149);
-    IOSleep(250);
+    IOSleep(350);
 
     const uint16_t val = readCoef(0x46);
     mLastCoef46 = val;
@@ -493,6 +488,11 @@ void HDACore::runComboJackDetect() {
         mJackType      = HDAJackType::Headphone_TRS;
         mExtMicPlugged = false;
     }
+
+    // The MIC2 VREF gate has to be armed *after* the jack-type write: 0x45 is
+    // the UAJ control register and rewriting it clears the gate, which leaves
+    // the headset mic unbiased and therefore silent.
+    writeCoef(0x06, 0x6104);
 }
 
 void HDACore::initCodecHardware() {
@@ -541,10 +541,14 @@ void HDACore::initCodecHardware() {
     configureOutputPath(mProfile.speaker, true);
     configureOutputPath(mProfile.headphone, true);
     configureInputPath(mProfile.internalMic, true);
-    configureInputPath(mProfile.externalMic, true);
 
     mHpPlugged = isHeadphonePlugged();
     runComboJackDetect();
+
+    // Configure the external input path *after* the jack detect: runComboJackDetect
+    // rewrites coef 0x45/0x06 and the pin widget, which drops the MIC2 VREF gate.
+    // Doing it before leaves the headset mic unbiased and therefore silent.
+    configureInputPath(mProfile.externalMic, true);
 }
 
 bool HDACore::isHeadphonePlugged() const {
@@ -603,15 +607,29 @@ void HDACore::configureInputPath(const HDAInputPath &path, bool enable) {
 
     const HDAAmpCaps pinInAmp = decodeAmpCaps(readParam(path.pinNid, HDA_PARAM_AMP_IN_CAP));
     if (pinInAmp.nsteps > 0) {
-        // Digital Mic (0x12) uses 0 dB boost for clean noise floor; Analog Headset Mic (0x19) uses +20 dB (step 2)
+        // Analog combo-jack mic: +19.5 dB of analog boost ahead of the ADC. The
+        // reference AppleALC pathmap for this machine leaves the pin at 0 dB and
+        // relies on ADC gain alone; a couple of steps buys noise-floor margin
+        // without eating the whole ADC slider range.
         const uint8_t boostStep = (enable && isAnalogMic) ? ((pinInAmp.nsteps >= 2) ? 2u : 1u) : 0u;
         setAmpGain(path.pinNid, false, true, true, 0, boostStep, false);
     }
 
+    // Point the ADC at the stage that carries this input. This was never done
+    // for paths that go through an intermediate node: connIndex is an index
+    // *inside* that node, so the ADC's own selector was left at whatever the
+    // firmware picked.
+    mTransport->sendVerb(mCad, path.adcNid, HDA_VERB_SET_CONNECT_SEL, path.adcConnIndex);
+
     if (path.mixerNid != 0) {
-        setAmpGain(path.mixerNid, false, true, true, path.connIndex, 0, !enable);
-    } else {
-        mTransport->sendVerb(mCad, path.adcNid, HDA_VERB_SET_CONNECT_SEL, path.connIndex);
+        // Mixers have per-input amps (a connection is made live by unmuting it);
+        // selectors have no amps at all and need a plain connection select.
+        const HDAAmpCaps mixAmp = decodeAmpCaps(readParam(path.mixerNid, HDA_PARAM_AMP_IN_CAP));
+        if (mixAmp.nsteps == 0 && !mixAmp.canMute) {
+            mTransport->sendVerb(mCad, path.mixerNid, HDA_VERB_SET_CONNECT_SEL, path.connIndex);
+        } else {
+            setAmpGain(path.mixerNid, false, true, true, path.connIndex, 0, !enable);
+        }
     }
 
     const bool adcMute = (!enable) || muted;
@@ -641,7 +659,13 @@ bool HDACore::pollJackSense() {
         return true;
     }
 
-    if (!isRealtekComboCodec()) {
+    if (isRealtekComboCodec()) {
+        // Combo jacks are fully handled by runComboJackDetect() above; probing
+        // again here would rewrite coef 0x45/0x06 every poll and glitch audio.
+        return false;
+    }
+
+    {
         const bool nowMic = isExternalMicPlugged();
         if (nowMic != oldMic) {
             mExtMicPlugged = nowMic;
@@ -715,6 +739,13 @@ void HDACore::configureInputPathStream(bool isExtMic, uint8_t streamTag, uint16_
     mTransport->sendVerb(mCad, p.adcNid, HDA_VERB_SET_CHANNEL_STREAMID, streamChan);
 }
 
+void HDACore::clearInputPathStream(bool isExtMic) {
+    const HDAInputPath &p = isExtMic ? mProfile.externalMic : mProfile.internalMic;
+    if (!p.adcNid) return;
+    // Stream id 0 detaches the converter, so it stops driving its SDI line.
+    mTransport->sendVerb(mCad, p.adcNid, HDA_VERB_SET_CHANNEL_STREAMID, 0);
+}
+
 void HDACore::setPowerState(bool d0) {
     if (d0) {
         initCodecHardware();
@@ -767,6 +798,47 @@ void HDACore::formatJackDiag(char *buf, size_t len) const {
 
 void HDACore::formatCodecDiag(char *buf, size_t len) const {
     formatJackDiag(buf, len);
+}
+
+// Compact dump of the two capture paths. Used to tell "the codec is not
+// routing the headset mic at all" apart from "the codec routes it but the gain
+// is wrong", which look identical from the recorded file.
+void HDACore::formatMicDiag(char *buf, size_t len) const {
+    if (!mTransport || !buf || len == 0) return;
+
+    // GET_AMP_GAIN_MUTE payload mirrors the SET layout: bit 14 selects the
+    // input amp, bits 11:8 the index (mixer input), bit 0 the right channel.
+    auto ampGet = [&](uint8_t nid, uint8_t idx) -> uint32_t {
+        if (!nid) return 0xFFu;
+        uint32_t v = 0;
+        mTransport->sendVerb(mCad, nid, HDA_VERB_GET_AMP_GAIN_MUTE,
+                             static_cast<uint16_t>((static_cast<uint16_t>(idx & 0x0Fu) << 8) | 0x4000u), &v);
+        return v & 0xFFu;
+    };
+    auto selGet = [&](uint8_t nid) -> uint32_t {
+        if (!nid) return 0xFFu;
+        uint32_t v = 0;
+        mTransport->sendVerb(mCad, nid, HDA_VERB_GET_CONNECT_SEL, 0, &v);
+        return v & 0xFFu;
+    };
+
+    const HDAInputPath &e = mProfile.externalMic;
+    const HDAInputPath &i = mProfile.internalMic;
+
+    uint32_t eCtl = 0;
+    if (e.pinNid) mTransport->sendVerb(mCad, e.pinNid, HDA_VERB_GET_PIN_WIDGET_CTL, 0, &eCtl);
+
+    const uint8_t ePinSteps = decodeAmpCaps(readParam(e.pinNid, HDA_PARAM_AMP_IN_CAP)).nsteps;
+    const uint16_t c06 = isRealtekComboCodec() ? readCoef(0x06) : 0u;
+
+    snprintf(buf, len,
+             "EMIC pin=0x%02X adc=0x%02X mix=0x%02X idx=%u asel=%u ctl=0x%02X pinSteps=%u pinAmp=%u adcAmp=%u mixAmp=%u vol=%u c06=0x%04X "
+             "| IMIC pin=0x%02X adc=0x%02X mix=0x%02X idx=%u asel=%u adcAmp=%u vol=%u",
+             e.pinNid, e.adcNid, e.mixerNid, e.connIndex, selGet(e.adcNid), eCtl & 0xFFu,
+             ePinSteps, ampGet(e.pinNid, 0), ampGet(e.adcNid, 0), ampGet(e.mixerNid, e.connIndex),
+             mExtMicVolL, c06,
+             i.pinNid, i.adcNid, i.mixerNid, i.connIndex, selGet(i.adcNid),
+             ampGet(i.adcNid, 0), mIntMicVolL);
 }
 
 void HDACore::dumpHardwareState() const {

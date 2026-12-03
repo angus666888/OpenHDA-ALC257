@@ -50,6 +50,12 @@ struct HDAInputPath {
     uint8_t    pinCtl;      // 0x20=IN, 0x24=IN|VREF_80
     uint8_t    unsolTag;    // non-zero enables mic jack-sense unsol response
     HDAAmpCaps amp;         // ADC capture amp capabilities
+    // Index of mixerNid (or pinNid when mixerNid == 0) inside the ADC's own
+    // connection list. Kept separate from connIndex on purpose: connIndex is an
+    // index *inside the mixer*, this one is the ADC's selector. Conflating the
+    // two left the ADC pointing at whatever the firmware had selected, which
+    // made the headset mic capture pure silence.
+    uint8_t    adcConnIndex;
 };
 
 struct HDAInitVerb {
@@ -92,6 +98,18 @@ public:
     bool        isExternalMicPlugged() const;
     bool        currentHeadphonePlugged() const { return mHpPlugged; }
     bool        currentExtMicPlugged() const    { return mExtMicPlugged; }
+
+    // Last applied per-path volumes. The engines are created/destroyed on every
+    // plug event, so a newly built IOAudioControl must start from these values
+    // instead of a computed default, otherwise the user's setting is lost.
+    uint8_t     extMicVolumeL() const { return mExtMicVolL; }
+    uint8_t     extMicVolumeR() const { return mExtMicVolR; }
+    uint8_t     intMicVolumeL() const { return mIntMicVolL; }
+    uint8_t     intMicVolumeR() const { return mIntMicVolR; }
+    uint8_t     headphoneVolumeL() const { return mHpVolL; }
+    uint8_t     headphoneVolumeR() const { return mHpVolR; }
+    uint8_t     speakerVolumeL() const { return mSpkVolL; }
+    uint8_t     speakerVolumeR() const { return mSpkVolR; }
     HDAJackType currentJackType() const         { return mJackType; }
     bool        hasDualOutput() const {
         return mProfile.speaker.dacNid != 0 && mProfile.headphone.dacNid != 0 &&
@@ -113,7 +131,9 @@ public:
     void setPathInputMute(bool isExtMic, bool muted);
     void configureOutputPathStream(bool isHeadphone, uint8_t streamTag, uint16_t formatWord);
     void configureInputPathStream(bool isExtMic, uint8_t streamTag, uint16_t formatWord);
+    void clearInputPathStream(bool isExtMic);
     void formatJackDiag(char *buf, size_t len) const;
+    void formatMicDiag(char *buf, size_t len) const;
 
     // D0 / D3 Power Management
     void setPowerState(bool d0);

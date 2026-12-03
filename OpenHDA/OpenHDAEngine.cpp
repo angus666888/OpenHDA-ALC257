@@ -171,7 +171,15 @@ bool EngineImpl::createAudioStream() {
     }
 
     const auto &prof = mCore->profile();
-    const uint16_t ratesMask = isInput() ? prof.inPcmRates : prof.outPcmRates;
+    // Capture is capped at 96 kHz. The codec advertises 192 kHz for its ADCs,
+    // and CoreAudio happily opened the internal mic at 192 kHz, but that only
+    // buys DMA bandwidth (a 4096-frame ring drops from 85 ms to 21 ms) with no
+    // benefit for a laptop voice mic. 44.1/48/96 keep a comfortable margin.
+    const uint16_t inRatesCapped = static_cast<uint16_t>(
+        prof.inPcmRates & (HDA_RATE_BIT_44100 | HDA_RATE_BIT_48000 | HDA_RATE_BIT_96000));
+    const uint16_t ratesMask = isInput()
+        ? (inRatesCapped ? inRatesCapped : static_cast<uint16_t>(HDA_RATE_BIT_48000))
+        : prof.outPcmRates;
     const uint16_t bitsMask  = isInput() ? prof.inPcmBits  : prof.outPcmBits;
     const bool use24 = (bitsMask & HDA_BITS_24) != 0;
     mBitDepth      = use24 ? 24 : 16;
@@ -221,10 +229,28 @@ bool EngineImpl::createAudioControls() {
 
     if (amp.nsteps > 0) {
         SInt32 initVol = static_cast<SInt32>((amp.nsteps * 3) / 4);
-        if (isInput()) {
+
+        // Prefer the volume the user already set for this path: the external
+        // engines are rebuilt on every plug, and starting from a computed
+        // default threw away the user's setting (the mic came back "silent").
+        bool haveStored = false;
+        uint8_t stored  = 0;
+        if (mCore) {
+            switch (mKind) {
+                case EndpointKind::Speaker:     stored = mCore->speakerVolumeL();   haveStored = true; break;
+                case EndpointKind::Headphone:   stored = mCore->headphoneVolumeL(); haveStored = true; break;
+                case EndpointKind::InternalMic: stored = mCore->intMicVolumeL();    haveStored = true; break;
+                case EndpointKind::ExternalMic: stored = mCore->extMicVolumeL();    haveStored = true; break;
+            }
+        }
+
+        if (haveStored && stored > 0) {
+            initVol = stored;
+        } else if (isInput()) {
             const SInt32 ofs = static_cast<SInt32>(amp.offset <= amp.nsteps ? amp.offset : (amp.nsteps / 2));
             if (isExternal()) {
-                initVol = (ofs + 8 <= static_cast<SInt32>(amp.nsteps)) ? (ofs + 8) : ofs;
+                // Headset mic needs real gain; offset+8 was ~24/87 and sounded silent.
+                initVol = static_cast<SInt32>((amp.nsteps * 3) / 4);
             } else {
                 initVol = (ofs >= 8) ? (ofs - 8) : ofs;
             }
@@ -340,6 +366,11 @@ IOReturn EngineImpl::performAudioEngineStop() {
     mRunning = false;
     if (mOwner) IOAudioBridge::engSetState(mOwner, kIOAudioEngineStopped);
     mTransport->stopStream(mDma);
+    // Detach the converter from the stream. Every ADC defaults to SDI line 0,
+    // and the controller's input streams all read SDI 0, so leaving a stale
+    // stream tag on the other capture ADC makes it keep driving the same SDI
+    // line and corrupts (or silences) whichever mic is actually recording.
+    if (isInput() && mCore) mCore->clearInputPathStream(isExternal());
     if (mDma.ringVirt && mDma.activeBytes) {
         bzero(mDma.ringVirt, mDma.activeBytes);
         __asm__ volatile("sfence" ::: "memory");
@@ -523,7 +554,9 @@ IOReturn EngineImpl::convertInputSamples(const void *sampleBuf, void *destBuf,
         for (UInt32 i = 0; i < sampleCount; ++i) {
             const float x = static_cast<float>(src[i] >> 8) * kScale24;
             const UInt32 c = (ch == 2) ? (i & 1u) : 0u;
-            const float y = x - mHpfPrevIn[c] + kHpfAlpha * mHpfPrevOut[c];
+            float y = x - mHpfPrevIn[c] + kHpfAlpha * mHpfPrevOut[c];
+            if (y >  1.0f) y =  1.0f;
+            if (y < -1.0f) y = -1.0f;
             mHpfPrevIn[c]  = x;
             mHpfPrevOut[c] = y;
             dst[i] = y;
@@ -534,16 +567,18 @@ IOReturn EngineImpl::convertInputSamples(const void *sampleBuf, void *destBuf,
         for (UInt32 i = 0; i < sampleCount; ++i) {
             const float x = static_cast<float>(src[i]) * kScale16;
             const UInt32 c = (ch == 2) ? (i & 1u) : 0u;
-            const float y = x - mHpfPrevIn[c] + kHpfAlpha * mHpfPrevOut[c];
+            float y = x - mHpfPrevIn[c] + kHpfAlpha * mHpfPrevOut[c];
+            if (y >  1.0f) y =  1.0f;
+            if (y < -1.0f) y = -1.0f;
             mHpfPrevIn[c]  = x;
             mHpfPrevOut[c] = y;
             dst[i] = y;
         }
     }
 
-    if (mTransport && mTransport->isDebugEnabled()) {
+    {
         int32_t pk = mPeak;
-        for (UInt32 i = 0; i < sampleCount; ++i) {
+        for (UInt32 i = 0; i < sampleCount; i += 8) {
             float a = dst[i] < 0.0f ? -dst[i] : dst[i];
             int32_t pm = static_cast<int32_t>(a * 1000.0f);
             if (pm > pk) pk = pm;
@@ -576,8 +611,8 @@ void EngineImpl::handleBufferWrapInterrupt() {
     ++mWrapCount;
     if (mTransport && (mWrapCount == 1 || (mWrapCount % 100 == 0))) {
         char wbuf[220];
-        snprintf(wbuf, sizeof(wbuf), "wraps=%u clip=%u frames=%u gap=%u/%u back=%u late=%u peak=%d/1000 LPIB=%u",
-                 mWrapCount, static_cast<unsigned>(mClipCalls),
+        snprintf(wbuf, sizeof(wbuf), "wraps=%u clip=%u conv=%u frames=%u gap=%u/%u back=%u late=%u peak=%d/1000 LPIB=%u",
+                 mWrapCount, static_cast<unsigned>(mClipCalls), static_cast<unsigned>(mConvCalls),
                  static_cast<unsigned>(mFramesClipped),
                  static_cast<unsigned>(mGapCount), static_cast<unsigned>(mGapFrames),
                  static_cast<unsigned>(mBackCount), static_cast<unsigned>(mLateCount),

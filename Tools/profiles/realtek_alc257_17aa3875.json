@@ -38,21 +38,22 @@
   },
   "input": {
     "internalMic": {
-      "adcNid": 8,
-      "mixerNid": 35,
+      "adcNid": 7,
+      "mixerNid": 36,
       "pinNid": 18,
-      "connIndex": 5,
+      "connIndex": 0,
       "pinCtl": 32,
       "amp": {
         "offset": 23,
         "nsteps": 63,
         "stepSize": 2,
         "canMute": true
-      }
+      },
+      "adcConnIndex": 0
     },
     "externalMic": {
-      "adcNid": 9,
-      "mixerNid": 34,
+      "adcNid": 8,
+      "mixerNid": 35,
       "pinNid": 25,
       "connIndex": 1,
       "pinCtl": 36,
@@ -62,7 +63,8 @@
         "nsteps": 63,
         "stepSize": 2,
         "canMute": true
-      }
+      },
+      "adcConnIndex": 0
     },
     "pcmRatesMask": 1376,
     "pcmBitsMask": 14

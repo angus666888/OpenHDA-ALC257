@@ -122,6 +122,10 @@ void DeviceImpl::syncJackStates() {
         char jbuf[192];
         mCore.formatJackDiag(jbuf, sizeof(jbuf));
         reinterpret_cast<IOService *>(mOwner)->setProperty("OpenHDADiagJack", jbuf);
+
+        char mbuf[288];
+        mCore.formatMicDiag(mbuf, sizeof(mbuf));
+        reinterpret_cast<IOService *>(mOwner)->setProperty("OpenHDADiagMic", mbuf);
     }
 }
 
