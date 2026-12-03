@@ -104,6 +104,16 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
     uint16_t defBits  = static_cast<uint16_t>((defPcm >> 16) & 0x001Fu);
     if (defRates == 0) defRates = HDA_RATE_BIT_44100 | HDA_RATE_BIT_48000;
     if (defBits  == 0) defBits  = HDA_BITS_16 | HDA_BITS_24;
+    const HDAAmpCaps defAmpOut = decodeAmpCaps(readParam(afgNid, HDA_PARAM_AMP_OUT_CAP));
+    const HDAAmpCaps defAmpIn  = decodeAmpCaps(readParam(afgNid, HDA_PARAM_AMP_IN_CAP));
+    auto readOutAmp = [&](uint8_t nid) -> HDAAmpCaps {
+        HDAAmpCaps c = decodeAmpCaps(readParam(nid, HDA_PARAM_AMP_OUT_CAP));
+        return (c.nsteps || c.canMute) ? c : defAmpOut;
+    };
+    auto readInAmp = [&](uint8_t nid) -> HDAAmpCaps {
+        HDAAmpCaps c = decodeAmpCaps(readParam(nid, HDA_PARAM_AMP_IN_CAP));
+        return (c.nsteps || c.canMute) ? c : defAmpIn;
+    };
 
     const uint32_t nc = readParam(afgNid, HDA_PARAM_NODE_COUNT);
     const uint8_t startNid = static_cast<uint8_t>((nc >> 16) & 0xFFu);
@@ -161,18 +171,28 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
             outConnIdx = fallbackIdx;
             return fallbackDac;
         }
-        // 2-hop through Mixer / Selector
+        // 2-hop through Mixer / Selector (prefer an unused DAC first)
         for (uint8_t c = 0; c < pin.connCount; ++c) {
             const MiniNode *mid = findNode(pin.conns[c]);
             if (mid && (mid->type == HDA_WIDGET_AUD_MIX || mid->type == HDA_WIDGET_AUD_SEL)) {
                 for (uint8_t m = 0; m < mid->connCount; ++m) {
                     const MiniNode *n = findNode(mid->conns[m]);
                     if (n && n->type == HDA_WIDGET_AUD_OUT) {
-                        outConnIdx = c;
-                        return n->nid;
+                        if (n->nid != avoidDac) {
+                            outConnIdx = c;
+                            return n->nid;
+                        }
+                        if (!fallbackDac) {
+                            fallbackDac = n->nid;
+                            fallbackIdx = c;
+                        }
                     }
                 }
             }
+        }
+        if (fallbackDac) {
+            outConnIdx = fallbackIdx;
+            return fallbackDac;
         }
         return 0;
     };
@@ -182,26 +202,40 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
         outMix = 0;
         outIdx = 0;
         outAdcIdx = 0;
+        uint8_t fbAdc = 0, fbMix = 0, fbIdx = 0, fbAdcIdx = 0;
         for (uint8_t i = 0; i < nodeCount; ++i) {
-            if (nodes[i].type != HDA_WIDGET_AUD_IN || nodes[i].nid == avoidAdc) continue;
+            if (nodes[i].type != HDA_WIDGET_AUD_IN) continue;
+            const bool isAvoid = (nodes[i].nid == avoidAdc);
             for (uint8_t c = 0; c < nodes[i].connCount; ++c) {
                 if (nodes[i].conns[c] == pinNid) {
-                    outIdx = c;
-                    outAdcIdx = c;
-                    return nodes[i].nid;
+                    if (!isAvoid) {
+                        outIdx = c;
+                        outAdcIdx = c;
+                        return nodes[i].nid;
+                    }
+                    if (!fbAdc) { fbAdc = nodes[i].nid; fbMix = 0; fbIdx = c; fbAdcIdx = c; }
                 }
                 const MiniNode *mid = findNode(nodes[i].conns[c]);
                 if (mid && (mid->type == HDA_WIDGET_AUD_MIX || mid->type == HDA_WIDGET_AUD_SEL)) {
                     for (uint8_t m = 0; m < mid->connCount; ++m) {
                         if (mid->conns[m] == pinNid) {
-                            outMix = mid->nid;
-                            outIdx = m;
-                            outAdcIdx = c;   // selector position of the mixer on the ADC
-                            return nodes[i].nid;
+                            if (!isAvoid) {
+                                outMix = mid->nid;
+                                outIdx = m;
+                                outAdcIdx = c;
+                                return nodes[i].nid;
+                            }
+                            if (!fbAdc) { fbAdc = nodes[i].nid; fbMix = mid->nid; fbIdx = m; fbAdcIdx = c; }
                         }
                     }
                 }
             }
+        }
+        if (fbAdc) {
+            outMix = fbMix;
+            outIdx = fbIdx;
+            outAdcIdx = fbAdcIdx;
+            return fbAdc;
         }
         return 0;
     };
@@ -232,7 +266,7 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
                 mProfile.speaker.pinCtl     = HDA_PIN_CTL_OUT_EN;
                 mProfile.speaker.useEapd    = hasEapd;
                 mProfile.speaker.pinHasMute = pinAmp.canMute;
-                mProfile.speaker.amp        = decodeAmpCaps(readParam(dac, HDA_PARAM_AMP_OUT_CAP));
+                mProfile.speaker.amp        = readOutAmp(dac);
             }
         } else if (dev == 2 && mProfile.headphone.pinNid == 0) {
             uint8_t connIdx = 0;
@@ -245,7 +279,7 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
                 mProfile.headphone.useEapd    = hasEapd;
                 mProfile.headphone.pinHasMute = pinAmp.canMute;
                 mProfile.headphone.unsolTag   = 0x01;
-                mProfile.headphone.amp        = decodeAmpCaps(readParam(dac, HDA_PARAM_AMP_OUT_CAP));
+                mProfile.headphone.amp        = readOutAmp(dac);
             }
         } else if (dev == 0x0A) {
             const bool isInternal = (connectivity == 2 || loc == 1);
@@ -259,7 +293,7 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
                     mProfile.internalMic.connIndex = idx;
                     mProfile.internalMic.adcConnIndex = adcIdx;
                     mProfile.internalMic.pinCtl    = HDA_PIN_CTL_IN_EN;
-                    mProfile.internalMic.amp       = decodeAmpCaps(readParam(adc, HDA_PARAM_AMP_IN_CAP));
+                    mProfile.internalMic.amp       = readInAmp(adc);
                 }
             } else if (!isInternal && mProfile.externalMic.pinNid == 0) {
                 uint8_t mix = 0, idx = 0, adcIdx = 0;
@@ -272,7 +306,7 @@ bool HDACore::buildGenericProfile(uint8_t afgNid) {
                     mProfile.externalMic.adcConnIndex = adcIdx;
                     mProfile.externalMic.pinCtl    = HDA_PIN_CTL_IN_EN | HDA_PIN_CTL_VREF_80;
                     mProfile.externalMic.unsolTag  = 0x02;
-                    mProfile.externalMic.amp       = decodeAmpCaps(readParam(adc, HDA_PARAM_AMP_IN_CAP));
+                    mProfile.externalMic.amp       = readInAmp(adc);
                 }
             }
         }

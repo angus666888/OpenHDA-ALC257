@@ -327,30 +327,49 @@ IOReturn EngineImpl::performAudioEngineStart() {
         mCore->configureOutputPathStream(isExternal(), mDma.streamTag, fmtWord);
     }
 
-    // Match AppleHDAEngine::performAudioEngineStart: start DMA and wait for LPIB advance before initial timestamp
+    // Hard-reset the HDA stream descriptor (SRST) before starting DMA.
+    // stopStream() only clears RUN, leaving LPIB frozen at wherever the previous
+    // sound stopped (e.g. frame 3584/4096). Resuming without SRST causes LPIB>0
+    // immediately and fires the first wrap IRQ 10 ms later while CoreAudio thinks
+    // frame 0 just started -> instant crackle/pop/stutter on sudden notifications
+    // after idle! configureStream() resets LPIB to 0 and reloads CBL/LVI/FMT/BDL.
+    const UInt32 cyclicBytes = kNumSampleFramesPerBuffer * mBytesPerFrame;
+    mTransport->configureStream(mDma, cyclicBytes, fmtWord);
+
+    // Match AppleHDAEngine::performAudioEngineStart: start DMA and wait for LPIB advance from 0
     mTransport->startStream(mDma);
     for (int w = 0; w < 200; ++w) {
         if (mTransport->getStreamLPIB(mDma) > 0) break;
         IODelay(10);
     }
-    IOAudioBridge::engTakeTimeStamp(mOwner, false);
+    uint64_t startAbs = 0;
+    clock_get_uptime(&startAbs);
+    const UInt32 startFrame = getCurrentSampleFrame();
+    if (startFrame > 0 && startFrame <= (kNumSampleFramesPerBuffer / 2) && mSampleRate > 0) {
+        const uint64_t deltaNs = (static_cast<uint64_t>(startFrame) * 1000000000ULL) / static_cast<uint64_t>(mSampleRate);
+        uint64_t deltaAbs = 0;
+        nanoseconds_to_absolutetime(deltaNs, &deltaAbs);
+        if (startAbs > deltaAbs) startAbs -= deltaAbs;
+    }
+    IOAudioBridge::engTakeTimeStamp(mOwner, false, reinterpret_cast<AbsoluteTime *>(&startAbs));
 
     mRunning   = true;
     IOAudioBridge::engSetState(mOwner, kIOAudioEngineRunning);
     mHpfPrevIn[0]  = mHpfPrevIn[1]  = 0.0f;
     mHpfPrevOut[0] = mHpfPrevOut[1] = 0.0f;
-    mMixCalls  = 0;
-    mClipCalls = 0;
-    mConvCalls = 0;
-    mPeak      = 0;
-    mWrapCount = 0;
-    mFramesClipped = 0;
-    mGapFrames     = 0;
-    mGapCount      = 0;
-    mBackCount     = 0;
-    mLateCount     = 0;
-    mLastClipEnd   = 0;
-    mLastClipValid = false;
+    mMixCalls          = 0;
+    mClipCalls         = 0;
+    mConvCalls         = 0;
+    mPeak              = 0;
+    mWrapCount         = 0;
+    mFramesClipped     = 0;
+    mGapFrames         = 0;
+    mGapCount          = 0;
+    mBackCount         = 0;
+    mLateCount         = 0;
+    mLastClipEnd       = 0;
+    mLastWrapClipCalls = 0;
+    mLastClipValid     = false;
 
     const uint32_t sdBase = hdaStreamBase(mDma.streamIndex);
     char diagBuf[192];
@@ -375,8 +394,11 @@ IOReturn EngineImpl::performAudioEngineStop() {
     if (isInput() && mCore) mCore->clearInputPathStream(isExternal());
     if (mDma.ringVirt && mDma.activeBytes) {
         bzero(mDma.ringVirt, mDma.activeBytes);
-        __asm__ volatile("sfence" ::: "memory");
     }
+    if (mMixBuf && mMixBytes) {
+        bzero(mMixBuf, mMixBytes);
+    }
+    __asm__ volatile("sfence" ::: "memory");
     return kIOReturnSuccess;
 }
 
@@ -609,6 +631,18 @@ void EngineImpl::handleBufferWrapInterrupt() {
         if (nowAbs > deltaAbs) wrapAbs = nowAbs - deltaAbs;
     }
     IOAudioBridge::engTakeTimeStamp(mOwner, true, reinterpret_cast<AbsoluteTime *>(&wrapAbs));
+
+    // If an output engine runs idle with zero clipOutputSamples() calls across
+    // an entire lap, clear the DMA ring so stale audio from a previous short
+    // notification cannot loop or glitch when the next sound begins.
+    if (!isInput()) {
+        const uint32_t clipsNow = mClipCalls;
+        if (clipsNow == mLastWrapClipCalls && mDma.ringVirt && mDma.activeBytes) {
+            bzero(mDma.ringVirt, mDma.activeBytes);
+            __asm__ volatile("sfence" ::: "memory");
+        }
+        mLastWrapClipCalls = clipsNow;
+    }
 
     ++mWrapCount;
     if (mTransport && (mWrapCount == 1 || (mWrapCount % 100 == 0))) {

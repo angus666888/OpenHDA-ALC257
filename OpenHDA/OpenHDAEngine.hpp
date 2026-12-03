@@ -115,8 +115,9 @@ private:
     volatile uint32_t      mGapCount      = 0;
     volatile uint32_t      mBackCount     = 0;
     volatile uint32_t      mLateCount     = 0;
-    uint32_t               mLastClipEnd   = 0;
-    bool                   mLastClipValid = false;
+    uint32_t               mLastClipEnd       = 0;
+    uint32_t               mLastWrapClipCalls = 0;
+    bool                   mLastClipValid     = false;
 };
 
 } // namespace OpenHDA
