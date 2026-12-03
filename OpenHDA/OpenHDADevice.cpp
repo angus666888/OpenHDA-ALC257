@@ -53,7 +53,7 @@ void DeviceImpl::onJackPoll(OSObject *owner, IOTimerEventSource *sender) {
         if (obj->impl->mCore.pollJackSense()) {
             obj->impl->syncJackStates();
         }
-        if (sender) sender->setTimeoutMS(500);
+        if (sender) sender->setTimeoutMS(2000);
     }
 }
 
@@ -90,24 +90,33 @@ void DeviceImpl::removeEndpointEngine(EndpointKind kind) {
 
 void DeviceImpl::syncJackStates() {
     const bool hpPlug  = mCore.currentHeadphonePlugged() && mCore.hasDualOutput();
-    const bool micPlug = mCore.currentExtMicPlugged()    && mCore.hasDualInput();
-    const bool hpChanged  = (mLastJackHp  < 0) || (hpPlug  != (mLastJackHp  != 0));
-    const bool micChanged = (mLastJackMic < 0) || (micPlug != (mLastJackMic != 0));
+    const bool micPlug = mAllowInput && mCore.currentExtMicPlugged() && mCore.hasDualInput();
 
-    // The external engines are permanent: CoreAudio only auto-switches the default
-    // device when the 'jack' control on an *existing* device flips 0 -> 1. Creating a
-    // brand-new IOAudioEngine on plug never triggers the switch.
-    // Only publish real edges. Re-sending the same jack value also sends a format
-    // change notification and can interrupt a live stream, so it must not happen
-    // on every unsolicited event or while the state is merely being re-read.
-    for (uint32_t i = 0; i < mEngineCount; ++i) {
-        EngineImpl *eng = mEngines[i];
-        if (!eng) continue;
-        if (hpChanged  && eng->kind() == EndpointKind::Headphone)   eng->updateJackConnected(hpPlug);
-        if (micChanged && eng->kind() == EndpointKind::ExternalMic) eng->updateJackConnected(micPlug);
+    if (hpPlug && !hasEndpointEngine(EndpointKind::Headphone)) {
+        if (addEndpointEngine(EndpointKind::Headphone, 1)) {
+            IOSleep(50);
+            for (uint32_t i = 0; i < mEngineCount; ++i) {
+                if (mEngines[i] && mEngines[i]->kind() == EndpointKind::Headphone) {
+                    mEngines[i]->updateJackConnected(true);
+                }
+            }
+        }
+    } else if (!hpPlug && hasEndpointEngine(EndpointKind::Headphone)) {
+        removeEndpointEngine(EndpointKind::Headphone);
     }
-    mLastJackHp  = hpPlug  ? 1 : 0;
-    mLastJackMic = micPlug ? 1 : 0;
+
+    if (micPlug && !hasEndpointEngine(EndpointKind::ExternalMic)) {
+        if (addEndpointEngine(EndpointKind::ExternalMic, 1)) {
+            IOSleep(50);
+            for (uint32_t i = 0; i < mEngineCount; ++i) {
+                if (mEngines[i] && mEngines[i]->kind() == EndpointKind::ExternalMic) {
+                    mEngines[i]->updateJackConnected(true);
+                }
+            }
+        }
+    } else if (!micPlug && hasEndpointEngine(EndpointKind::ExternalMic)) {
+        removeEndpointEngine(EndpointKind::ExternalMic);
+    }
 
     if (mOwner) {
         char jbuf[192];
@@ -162,6 +171,7 @@ bool DeviceImpl::initHardware(DynamicAudioDeviceObj *owner, IOService *provider)
     PE_parse_boot_argn("openhda_debug",   &debugFlag, sizeof(debugFlag));
     PE_parse_boot_argn("openhda_generic", &forceGen,  sizeof(forceGen));
     PE_parse_boot_argn("openhda_noinput", &disableIn, sizeof(disableIn));
+    mAllowInput = (disableIn == 0);
 
     IOWorkLoop *wl = IOAudioBridge::devGetWorkLoop(mOwner);
     if (!wl) return false;
@@ -199,14 +209,7 @@ bool DeviceImpl::initHardware(DynamicAudioDeviceObj *owner, IOService *provider)
     if (disableIn == 0 && prof.internalMic.adcNid) {
         addEndpointEngine(EndpointKind::InternalMic, 0);
     }
-    // Headphones / external mic engines exist from boot (stream marked unavailable while
-    // unplugged) so the jack control can deliver a live 0 -> 1 edge to coreaudiod.
-    if (prof.headphone.dacNid) {
-        addEndpointEngine(EndpointKind::Headphone, 1);
-    }
-    if (disableIn == 0 && prof.externalMic.adcNid) {
-        addEndpointEngine(EndpointKind::ExternalMic, 1);
-    }
+    // External Headphones & External Microphone are dynamically activated only when plugged in
 
     if (mEngineCount == 0) {
         mTransport.release();
@@ -217,7 +220,7 @@ bool DeviceImpl::initHardware(DynamicAudioDeviceObj *owner, IOService *provider)
 
     mJackTimer = IOTimerEventSource::timerEventSource(reinterpret_cast<OSObject *>(mOwner), &DeviceImpl::onJackPoll);
     if (mJackTimer && mWorkLoop->addEventSource(mJackTimer) == kIOReturnSuccess) {
-        mJackTimer->setTimeoutMS(500);
+        mJackTimer->setTimeoutMS(2000);
     } else if (mJackTimer) {
         mJackTimer->release();
         mJackTimer = nullptr;
@@ -269,12 +272,12 @@ IOReturn DeviceImpl::performPowerStateChange(AudioDevicePowerState oldPowerState
     } else if (oldPowerState == kAudioDeviceSleep && newPowerState != kAudioDeviceSleep) {
         if (mTransport.resumeController()) {
             mCore.setPowerState(true);
+            syncJackStates();
             for (uint32_t i = 0; i < mEngineCount; ++i) {
                 if (mEngines[i]) mEngines[i]->restoreStreamsAfterWake();
             }
             if (mOwner) IOAudioBridge::devFlushAudioControls(mOwner);
-            syncJackStates();
-            if (mJackTimer) mJackTimer->setTimeoutMS(500);
+            if (mJackTimer) mJackTimer->setTimeoutMS(2000);
         }
     }
     return kIOReturnSuccess;

@@ -363,12 +363,26 @@ void HDACore::writeCoef(uint8_t idx, uint16_t val) {
     writeCoefEx(0x20, idx, val);
 }
 
-uint16_t HDACore::readCoef(uint8_t idx) const {
+uint16_t HDACore::readCoefEx(uint8_t nid, uint8_t idx) const {
     if (!mTransport) return 0;
     uint32_t resp = 0;
-    mTransport->sendVerb(mCad, 0x20, HDA_VERB_SET_COEF_INDEX, idx);
-    mTransport->sendVerb(mCad, 0x20, HDA_VERB_GET_PROC_COEF, 0, &resp);
+    mTransport->sendVerb(mCad, nid, HDA_VERB_SET_COEF_INDEX, idx);
+    mTransport->sendVerb(mCad, nid, HDA_VERB_GET_PROC_COEF, 0, &resp);
     return static_cast<uint16_t>(resp & 0xFFFFu);
+}
+
+uint16_t HDACore::readCoef(uint8_t idx) const {
+    return readCoefEx(0x20, idx);
+}
+
+void HDACore::updateCoefEx(uint8_t nid, uint8_t idx, uint16_t mask, uint16_t val) {
+    const uint16_t cur = readCoefEx(nid, idx);
+    const uint16_t nxt = static_cast<uint16_t>((cur & ~mask) | (val & mask));
+    writeCoefEx(nid, idx, nxt);
+}
+
+void HDACore::updateCoef(uint8_t idx, uint16_t mask, uint16_t val) {
+    updateCoefEx(0x20, idx, mask, val);
 }
 
 bool HDACore::isRealtekComboCodec() const {
@@ -379,13 +393,6 @@ bool HDACore::isRealtekComboCodec() const {
 }
 
 void HDACore::runComboJackDetect() {
-    // The first call happens from initCodecHardware() before any IOAudioEngine
-    // exists, so a settling sleep is safe there. Later calls run from the 500 ms
-    // jack timer on the same workloop as HDA interrupts and takeTimeStamp;
-    // sleeping there starves the audio engine and produces periodic pops.
-    const bool initialDetect = !mJackDetectInitialized;
-    if (initialDetect) mJackDetectInitialized = true;
-
     if (!isRealtekComboCodec()) {
         mExtMicPlugged = isExternalMicPlugged();
         mJackType      = mExtMicPlugged ? HDAJackType::Headset_CTIA
@@ -398,17 +405,12 @@ void HDACore::runComboJackDetect() {
     if (c46Init & 0x3000u) {
         writeCoef(0x46, static_cast<uint16_t>(c46Init & ~0x3000u));
     }
-    if (readCoef(0x36) != 0x5757) {
-        writeCoef(0x36, 0x5757);
-    }
+    writeCoef(0x36, 0x5757);
+
     if (!mHpPlugged) {
         mLastCoef46    = readCoef(0x46);
         mExtMicPlugged = false;
         mJackType      = HDAJackType::None;
-        if (mLastAppliedJackType != HDAJackType::None) {
-            writeCoef(0x45, 0xC089);   // unplugged / TRS: mic path off
-            mLastAppliedJackType = HDAJackType::None;
-        }
         return;
     }
 
@@ -421,44 +423,42 @@ void HDACore::runComboJackDetect() {
     PE_parse_boot_argn("openhda_uaj", &uajMode, sizeof(uajMode));
 
     if (mProfile.vendorId == 0x10EC0257u && uajMode == 0) {
-        // ALC257 detects CTIA/OMTP itself in COEF 0x46, but the analog mic switch in
-        // COEF 0x45 still has to be armed by software: bit 10 = headset-mic path,
-        // bit 13 selects OMTP. A plain TRS plug leaves both clear (0xC089).
-        // Without this the ADC sees a grounded mic line -> digital silence.
-        if (initialDetect) IOSleep(150); // first boot only; 500 ms poll is the runtime settle delay
+        IODelay(200);
+        const uint16_t c45 = readCoef(0x45);
         const uint16_t val = readCoef(0x46);
         mLastCoef46 = val;
         const uint16_t bits = static_cast<uint16_t>(val & 0x0070u);
-        const HDAJackType newType = (bits == 0x0070u) ? HDAJackType::Headset_CTIA
-                                  : (bits != 0x0000u) ? HDAJackType::Headset_OMTP
-                                  : (isExternalMicPlugged() ? HDAJackType::Headset_CTIA
-                                                            : HDAJackType::Headphone_TRS);
-        mJackType      = newType;
-        mExtMicPlugged = (newType != HDAJackType::Headphone_TRS && newType != HDAJackType::None);
-        if (newType != mLastAppliedJackType) {
-            switch (newType) {
-                case HDAJackType::Headset_CTIA:
-                    writeCoef(0x45, 0xD489);   // mic path on, CTIA wiring
-                    writeCoef(0x1B, 0x0C6B);
-                    writeCoefEx(0x57, 0x03, 0x8EA6);
-                    break;
-                case HDAJackType::Headset_OMTP:
-                    writeCoef(0x45, 0xE489);   // mic path on, OMTP wiring
-                    writeCoef(0x1B, 0x0C6B);
-                    writeCoefEx(0x57, 0x03, 0x8EA6);
-                    break;
-                default:
-                    writeCoef(0x45, 0xC089);   // TRS: no mic
-                    break;
+        const bool hwAutoUaj = ((c45 & 0xF000u) == 0x5000u);
+
+        if (bits == 0x0070u) {
+            mJackType      = HDAJackType::Headset_CTIA;
+            mExtMicPlugged = true;
+            if (!hwAutoUaj) {
+                writeCoef(0x06, 0x6104);
+                writeCoef(0x45, 0xD489);
             }
-            mLastAppliedJackType = newType;
+        } else if (bits != 0x0000u) {
+            mJackType      = HDAJackType::Headset_OMTP;
+            mExtMicPlugged = true;
+            if (!hwAutoUaj) {
+                writeCoef(0x06, 0x6104);
+                writeCoef(0x45, 0xE489);
+            }
+        } else {
+            const bool pin19 = isExternalMicPlugged();
+            mJackType      = pin19 ? HDAJackType::Headset_CTIA : HDAJackType::Headphone_TRS;
+            mExtMicPlugged = pin19;
+            if (pin19 && !hwAutoUaj) {
+                writeCoef(0x06, 0x6104);
+                writeCoef(0x45, 0xD489);
+            }
         }
         return;
     }
 
     if (uajMode == 3) {
         writeCoef(0x45, 0x5089); // Explicit hardware Auto-UAJ
-        if (initialDetect) IOSleep(200); // first boot only
+        IOSleep(200);
         mLastCoef46    = readCoef(0x46);
         mJackType      = HDAJackType::Headset_CTIA;
         mExtMicPlugged = true;
@@ -470,7 +470,7 @@ void HDACore::runComboJackDetect() {
     writeCoef(0x1B, 0x0E4B);
     writeCoef(0x45, 0xD089);
     writeCoef(0x49, 0x0149);
-    if (initialDetect) IOSleep(250); // first boot only
+    IOSleep(250);
 
     const uint16_t val = readCoef(0x46);
     mLastCoef46 = val;
@@ -504,6 +504,16 @@ void HDACore::initCodecHardware() {
             const HDAInitVerb &v = mProfile.initVerbs[i];
             mTransport->sendVerb(mCad, v.nid, v.verb, v.param);
         }
+    }
+
+    // Linux alc256_init / patch_alc269 ALC257 baseline COEFs (power, loopback & jack calibration)
+    if (isRealtekComboCodec()) {
+        updateCoef(0x10, 1u << 9, 0);
+        updateCoefEx(0x57, 0x04, 0x0007u, 0x0004u); // High power mode
+        updateCoef(0x46, 3u << 12, 0);              // Clear 3k pulldown
+        updateCoefEx(0x53, 0x02, 0x8000u, 0x8000u); // Reset internal analog calibration
+        updateCoefEx(0x53, 0x02, 0x8000u, 0x0000u);
+        writeCoef(0x36, 0x5757);                    // Disable 1Ah PC-Beep loopback
     }
 
     // Power all active DACs, Pins, ADCs, Mixers to D0
@@ -618,27 +628,27 @@ bool HDACore::handleUnsolEvent(uint8_t tag) {
 }
 
 bool HDACore::pollJackSense() {
-    const bool        oldHp   = mHpPlugged;
-    const bool        oldMic  = mExtMicPlugged;
-    const HDAJackType oldType = mJackType;
+    const bool oldHp  = mHpPlugged;
+    const bool oldMic = mExtMicPlugged;
 
-    mHpPlugged = isHeadphonePlugged();
-
-    if (isRealtekComboCodec()) {
-        // Re-evaluate the combo jack every poll: a headset's mic can appear/disappear
-        // without the headphone pin sense changing (TRS <-> TRRS).
+    const bool nowHp = isHeadphonePlugged();
+    if (nowHp != oldHp) {
+        mHpPlugged = nowHp;
         runComboJackDetect();
-    } else {
-        mExtMicPlugged = isExternalMicPlugged();
-        mJackType = mExtMicPlugged ? HDAJackType::Headset_CTIA
-                                   : (mHpPlugged ? HDAJackType::Headphone_TRS : HDAJackType::None);
-    }
-
-    if (mHpPlugged != oldHp || mExtMicPlugged != oldMic || mJackType != oldType) {
         if (mProfile.externalMic.pinNid) {
             configureInputPath(mProfile.externalMic, true);
         }
         return true;
+    }
+
+    if (!isRealtekComboCodec()) {
+        const bool nowMic = isExternalMicPlugged();
+        if (nowMic != oldMic) {
+            mExtMicPlugged = nowMic;
+            mJackType = nowMic ? HDAJackType::Headset_CTIA
+                               : (mHpPlugged ? HDAJackType::Headphone_TRS : HDAJackType::None);
+            return true;
+        }
     }
     return false;
 }

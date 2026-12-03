@@ -57,7 +57,6 @@ void HDAOpenTransport::write32(uint32_t off, uint32_t val) {
 
 bool HDAOpenTransport::init(OSObject *owner, IOInterruptEventSource::Action intrAction, IOPCIDevice *pci, IOWorkLoop *workLoop, bool debugLog) {
     if (!owner || !intrAction || !pci || !workLoop) return false;
-    mOwner    = owner;
     mPci      = pci;
     mWorkLoop = workLoop;
     mDebugLog = debugLog;
@@ -70,6 +69,11 @@ bool HDAOpenTransport::init(OSObject *owner, IOInterruptEventSource::Action intr
     if (pciVendor == 0x8086) {
         uint8_t tcsel = mPci->configRead8(0x44);
         mPci->configWrite8(0x44, static_cast<uint8_t>(tcsel & 0xF8u));
+        // Ensure PCIe Device Control (0x78) Enable No-Snoop (bit 11) is cleared for cache-coherent DMA
+        uint16_t devCtl = mPci->configRead16(0x78);
+        if (devCtl & (1u << 11)) {
+            mPci->configWrite16(0x78, static_cast<uint16_t>(devCtl & ~(1u << 11)));
+        }
     }
 
     mBar0Map = mPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
@@ -170,7 +174,6 @@ void HDAOpenTransport::release() {
         mBar0Map = nullptr;
     }
     mRegs     = nullptr;
-    mOwner    = nullptr;
     mPci      = nullptr;
     mWorkLoop = nullptr;
 }
@@ -400,16 +403,6 @@ void HDAOpenTransport::handleInterrupt() {
         const uint32_t base = hdaStreamBase(sd);
         const uint8_t sts = read8(base + HDA_SD_STS);
         write8(base + HDA_SD_STS, HDA_SD_STS_CLEAR);
-        if (sts & (HDA_SD_STS_FIFOE | HDA_SD_STS_DESE)) {
-            ++mStreamErrorCount;
-            if (mOwner) {
-                char ebuf[96];
-                snprintf(ebuf, sizeof(ebuf), "sd=%u sts=0x%02X errors=%u",
-                         static_cast<unsigned>(sd), static_cast<unsigned>(sts),
-                         static_cast<unsigned>(mStreamErrorCount));
-                reinterpret_cast<IOService *>(mOwner)->setProperty("OpenHDADiagStreamError", ebuf);
-            }
-        }
         if ((sts & HDA_SD_STS_BCIS) && mWrapCb) {
             mWrapCb(mCbCtx, sd);
         }
@@ -551,7 +544,7 @@ bool HDAOpenTransport::startStream(HDAStreamDMA &stream) {
     write8(base + HDA_SD_STS, HDA_SD_STS_CLEAR);
     const uint32_t ctl =
         (static_cast<uint32_t>(stream.streamTag & 0x0Fu) << HDA_SD_CTL_STRM_SHIFT) |
-        HDA_SD_CTL_IOCE | HDA_SD_CTL_FEIE | HDA_SD_CTL_DEIE | HDA_SD_CTL_RUN;
+        HDA_SD_CTL_TP | HDA_SD_CTL_IOCE | HDA_SD_CTL_FEIE | HDA_SD_CTL_DEIE | HDA_SD_CTL_RUN;
     write32(base + HDA_SD_CTL, ctl);
     stream.active = true;
     return true;

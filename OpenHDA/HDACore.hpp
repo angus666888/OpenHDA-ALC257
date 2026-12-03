@@ -143,6 +143,9 @@ private:
     void     writeCoef(uint8_t idx, uint16_t val);
     void     writeCoefEx(uint8_t nid, uint8_t idx, uint16_t val);
     uint16_t readCoef(uint8_t idx) const;
+    uint16_t readCoefEx(uint8_t nid, uint8_t idx) const;
+    void     updateCoef(uint8_t idx, uint16_t mask, uint16_t val);
+    void     updateCoefEx(uint8_t nid, uint8_t idx, uint16_t mask, uint16_t val);
     bool     isRealtekComboCodec() const;
     void     runComboJackDetect();
     uint32_t readParam(uint8_t nid, uint8_t param) const;
@@ -157,11 +160,7 @@ private:
     bool              mHpPlugged     = false;
     bool              mExtMicPlugged = false;
     HDAJackType       mJackType      = HDAJackType::None;
-    HDAJackType       mLastAppliedJackType = HDAJackType::None;
     uint16_t          mLastCoef46    = 0;
-    // Hardware settling delay is only safe before engines exist. Runtime jack
-    // polling shares the device workloop with audio IRQ/timestamp callbacks.
-    bool              mJackDetectInitialized = false;
     uint8_t           mSpkVolL       = 0;
     uint8_t           mSpkVolR       = 0;
     bool              mSpkMuted      = false;

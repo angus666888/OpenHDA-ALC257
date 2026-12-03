@@ -2,9 +2,12 @@
 //  OpenHDAEngine.hpp
 //  OpenHDA
 //
-//  Independent per-endpoint IOAudioEngine implementation backed by IOAudioBridge.
-//  Allows simultaneous dual-output (Speakers + Headphones) and dual-input (Internal + External Mic),
-//  with native AppleHDA-style 'jack' IOAudioToggleControl auto-switching.
+//  AppleHDA-aligned software audio engine layer backed by IOAudioBridge:
+//    - Independent per-endpoint engines (Internal Speakers, External Headphones,
+//      Internal Microphone, External Microphone) with dynamic jack hot-plug.
+//    - MXCSR/FTZ/DAZ kernel FPU guard during Float32 <-> PCM sample conversion.
+//    - LPIB-synchronized startup & monotonic wrap timestamping + sfence DMA barrier.
+//    - Dynamic sampleOffset / sampleLatency recalculation on rate/format changes.
 //
 
 #ifndef OPENHDA_ENGINE_HPP
@@ -48,6 +51,10 @@ public:
     IOReturn performFormatChange(void *audioStream,
                                  const IOAudioStreamFormat *newFormat,
                                  const IOAudioSampleRate *newSampleRate);
+    IOReturn eraseOutputSamples(const void *mixBuf, void *sampleBuf,
+                                UInt32 firstSampleFrame, UInt32 numSampleFrames,
+                                const IOAudioStreamFormat *streamFormat, void *audioStream);
+    const char *localUniqueId() const;
     IOReturn clipOutputSamples(const void *mixBuf, void *sampleBuf,
                                UInt32 firstSampleFrame, UInt32 numSampleFrames,
                                const IOAudioStreamFormat *streamFormat, void *audioStream);
@@ -64,6 +71,7 @@ private:
     bool createAudioStream();
     bool createAudioControls();
     bool registerStreamFormats(OSObject *stream, uint16_t ratesMask, uint16_t bitsMask, UInt32 &outDefaultRate);
+    void recalculateTimingOffsets();
     const char *endpointName() const;
     UInt32      terminalType() const;
 

@@ -35,10 +35,6 @@ enum AudioDevicePowerState : uint32_t {
 // ABI-verified instance sizes & vtable slot counts (macOS 26.7.1 IOAudioFamily 740.1)
 static constexpr size_t kIOAudioDeviceSize       = 0xE0;   // 224 bytes
 static constexpr size_t kIOAudioEngineSize       = 0x118;  // 280 bytes
-// Public IOAudioEngine members (offsetof verified against the SDK header and the
-// runtime setRunEraseHead disassembly: movb %bl, 0x98(%r14)).
-static constexpr size_t kIOAudioEngineNumErasesOffset = 0x94;
-static constexpr size_t kIOAudioEngineRunEraseOffset  = 0x98;
 static constexpr size_t kIOAudioDeviceTotalSlots = 326;    // 2 header + 324 fn slots
 static constexpr size_t kIOAudioEngineTotalSlots = 385;    // 2 header + 383 fn slots
 
@@ -67,6 +63,7 @@ namespace Slot {
 
     // IOAudioEngine
     static constexpr size_t Eng_PerformFormatChangeExt    = 268;
+    static constexpr size_t Eng_EraseOutputSamples        = 273;
     static constexpr size_t Eng_SetClockIsStable          = 274;
     static constexpr size_t Eng_InitHardware              = 318;
     static constexpr size_t Eng_SetDescription            = 321;
@@ -82,6 +79,7 @@ namespace Slot {
     static constexpr size_t Eng_AddDefaultAudioControl    = 357;
     static constexpr size_t Eng_SetNumSampleFramesPerBuf  = 362;
     static constexpr size_t Eng_SetState                  = 364;
+    static constexpr size_t Eng_GetLocalUniqueID          = 361;
     static constexpr size_t Eng_SetSampleRate             = 365;
     static constexpr size_t Eng_SetSampleLatency          = 366;
     static constexpr size_t Eng_SetSampleOffset           = 369;
@@ -173,7 +171,6 @@ public:
     static void     engSetClockIsStable(DynamicAudioEngineObj *eng, bool stable);
     static void     engSendFormatChangeNotification(DynamicAudioEngineObj *eng, OSObject *stream);
     static void     engSetSampleOffset(DynamicAudioEngineObj *eng, UInt32 offset);
-    static void     engSetNumErasesPerBuffer(DynamicAudioEngineObj *eng, UInt32 count);
     static void     engSetRunEraseHead(DynamicAudioEngineObj *eng, bool run);
     static IOReturn engAddAudioStream(DynamicAudioEngineObj *eng, OSObject *stream);
     static IOReturn engAddDefaultAudioControl(DynamicAudioEngineObj *eng, OSObject *ctrl);
@@ -235,9 +232,13 @@ private:
     static IOReturn           hookEngMixOutput(void *self, const void *sourceBuf, void *mixBuf,
                                                UInt32 firstFrame, UInt32 numFrames,
                                                const IOAudioStreamFormat *fmt, void *stream);
+    static IOReturn           hookEngEraseOutput(void *self, const void *mixBuf, void *sampleBuf,
+                                                 UInt32 firstFrame, UInt32 numFrames,
+                                                 const IOAudioStreamFormat *fmt, void *stream);
     static IOReturn           hookEngClipOutput(void *self, const void *mixBuf, void *sampleBuf,
                                                 UInt32 firstFrame, UInt32 numFrames,
                                                 const IOAudioStreamFormat *fmt, void *stream);
+    static OSString          *hookEngGetLocalUniqueID(void *self);
     static IOReturn           hookEngConvertInput(void *self, const void *sampleBuf, void *destBuf,
                                                   UInt32 firstFrame, UInt32 numFrames,
                                                   const IOAudioStreamFormat *fmt, void *stream);

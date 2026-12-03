@@ -75,6 +75,7 @@ static constexpr uint32_t HDA_SD_CTL_RUN     = (1u << 1);
 static constexpr uint32_t HDA_SD_CTL_IOCE    = (1u << 2);
 static constexpr uint32_t HDA_SD_CTL_FEIE    = (1u << 3);
 static constexpr uint32_t HDA_SD_CTL_DEIE    = (1u << 4);
+static constexpr uint32_t HDA_SD_CTL_TP      = (1u << 18); // Traffic Priority (Isochronous)
 static constexpr uint32_t HDA_SD_CTL_STRM_SHIFT = 20;
 
 // SDnSTS bits

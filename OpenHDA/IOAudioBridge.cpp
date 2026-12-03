@@ -8,6 +8,7 @@
 #include "OpenHDAEngine.hpp"
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSSymbol.h>
 
@@ -159,7 +160,9 @@ bool IOAudioBridge::bind() {
     sOurEngVtable[Slot::Eng_PerformAudioEngineStart]  = reinterpret_cast<void *>(&hookEngStart);
     sOurEngVtable[Slot::Eng_PerformAudioEngineStop]   = reinterpret_cast<void *>(&hookEngStopEngine);
     sOurEngVtable[Slot::Eng_MixOutputSamples]         = reinterpret_cast<void *>(&hookEngMixOutput);
+    sOurEngVtable[Slot::Eng_EraseOutputSamples]       = reinterpret_cast<void *>(&hookEngEraseOutput);
     sOurEngVtable[Slot::Eng_ClipOutputSamples]        = reinterpret_cast<void *>(&hookEngClipOutput);
+    sOurEngVtable[Slot::Eng_GetLocalUniqueID]         = reinterpret_cast<void *>(&hookEngGetLocalUniqueID);
     sOurEngVtable[Slot::Eng_ConvertInputSamples]      = reinterpret_cast<void *>(&hookEngConvertInput);
     sOurEngVtable[Slot::Eng_PerformFormatChangeExt]   = reinterpret_cast<void *>(&hookEngPerformFormatChangeExt);
     sOurEngVtable[Slot::Eng_PerformFormatChange]      = reinterpret_cast<void *>(&hookEngPerformFormatChange);
@@ -295,11 +298,6 @@ void IOAudioBridge::engSetSampleRate(DynamicAudioEngineObj *eng, const IOAudioSa
 void IOAudioBridge::engSetSampleOffset(DynamicAudioEngineObj *eng, UInt32 offset) {
     using Fn = void (*)(void *, UInt32);
     reinterpret_cast<Fn>(slotFn(sParentEngVptr, Slot::Eng_SetSampleOffset))(eng, offset);
-}
-
-void IOAudioBridge::engSetNumErasesPerBuffer(DynamicAudioEngineObj *eng, UInt32 count) {
-    // Public data member; there is no virtual setter for it.
-    *reinterpret_cast<UInt32 *>(reinterpret_cast<uint8_t *>(eng) + kIOAudioEngineNumErasesOffset) = count;
 }
 
 void IOAudioBridge::engSetRunEraseHead(DynamicAudioEngineObj *eng, bool run) {
@@ -529,6 +527,25 @@ IOReturn IOAudioBridge::hookEngMixOutput(void *self, const void *sourceBuf, void
     using SuperFn = IOReturn (*)(void *, const void *, void *, UInt32, UInt32, const IOAudioStreamFormat *, void *);
     return reinterpret_cast<SuperFn>(slotFn(sParentEngVptr, Slot::Eng_MixOutputSamples))(
         self, sourceBuf, mixBuf, firstFrame, numFrames, fmt, stream);
+}
+
+IOReturn IOAudioBridge::hookEngEraseOutput(void *self, const void *mixBuf, void *sampleBuf,
+                                           UInt32 firstFrame, UInt32 numFrames,
+                                           const IOAudioStreamFormat *fmt, void *stream) {
+    auto *obj = static_cast<DynamicAudioEngineObj *>(self);
+    if (obj && obj->impl) {
+        return obj->impl->eraseOutputSamples(mixBuf, sampleBuf, firstFrame, numFrames, fmt, stream);
+    }
+    return kIOReturnSuccess;
+}
+
+OSString *IOAudioBridge::hookEngGetLocalUniqueID(void *self) {
+    auto *obj = static_cast<DynamicAudioEngineObj *>(self);
+    if (obj && obj->impl) {
+        return OSString::withCString(obj->impl->localUniqueId());
+    }
+    using SuperFn = OSString *(*)(void *);
+    return reinterpret_cast<SuperFn>(slotFn(sParentEngVptr, Slot::Eng_GetLocalUniqueID))(self);
 }
 
 IOReturn IOAudioBridge::hookEngClipOutput(void *self, const void *mixBuf, void *sampleBuf,

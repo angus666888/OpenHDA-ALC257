@@ -9,7 +9,25 @@
 
 namespace OpenHDA {
 
-static constexpr UInt32 kJackControlSubType = 0x6A61636Bu; // 'jack' (kIOAudioToggleControlSubTypeJack)
+static constexpr UInt32 kJackControlSubType = 0x6A61636Bu; // 'jack'
+
+namespace {
+
+// RAII MXCSR guard matching AppleHDAEngine::clipOutputSamples / convertInputSamples:
+// masks all SSE FP exceptions and enables FTZ/DAZ (0x9FC0) to prevent denormal stalls.
+struct ScopedMxcsrGuard {
+    uint32_t saved = 0;
+    ScopedMxcsrGuard() {
+        __asm__ volatile("stmxcsr %0" : "=m"(saved));
+        uint32_t masked = (saved & 0xFFFF803Fu) | 0x9FC0u; // FTZ (bit 15) + DAZ (bit 6) + masked (12:7)
+        __asm__ volatile("ldmxcsr %0" :: "m"(masked));
+    }
+    ~ScopedMxcsrGuard() {
+        __asm__ volatile("ldmxcsr %0" :: "m"(saved));
+    }
+};
+
+} // namespace
 
 bool EngineImpl::configure(HDAOpenTransport *transport, HDACore *core, EndpointKind kind, uint8_t dmaSlotOrdinal) {
     if (!transport || !core) return false;
@@ -30,6 +48,16 @@ const char *EngineImpl::endpointName() const {
     return "OpenHDA Audio";
 }
 
+const char *EngineImpl::localUniqueId() const {
+    switch (mKind) {
+        case EndpointKind::Speaker:     return "OpenHDA-SPK";
+        case EndpointKind::Headphone:   return "OpenHDA-HP";
+        case EndpointKind::InternalMic: return "OpenHDA-IMIC";
+        case EndpointKind::ExternalMic: return "OpenHDA-EMIC";
+    }
+    return "OpenHDA-DEV";
+}
+
 UInt32 EngineImpl::terminalType() const {
     switch (mKind) {
         case EndpointKind::Speaker:     return 0x0301u; // OUTPUT_SPEAKER
@@ -38,6 +66,15 @@ UInt32 EngineImpl::terminalType() const {
         case EndpointKind::ExternalMic: return 0x0201u; // INPUT_MICROPHONE
     }
     return 0x0301u;
+}
+
+void EngineImpl::recalculateTimingOffsets() {
+    if (!mOwner) return;
+    // Align with AppleHDAEngine::recalculateEnginesSampleOffset: ~5.3 ms safety offset (>= 256 frames)
+    const UInt32 safetyFrames = (mSampleRate >= 88200) ? ((mSampleRate / 187u) & ~15u) : 256u;
+    const UInt32 latencyFrames = isInput() ? 256u : 512u;
+    IOAudioBridge::engSetSampleOffset(mOwner, safetyFrames < 256u ? 256u : safetyFrames);
+    IOAudioBridge::engSetSampleLatency(mOwner, latencyFrames);
 }
 
 void EngineImpl::onFree() {
@@ -56,26 +93,16 @@ bool EngineImpl::initHardware(DynamicAudioEngineObj *owner, IOService *) {
 
     IOAudioBridge::engSetDescription(mOwner, endpointName());
     IOAudioBridge::engSetNumSampleFramesPerBuffer(mOwner, kNumSampleFramesPerBuffer);
-    // 256-frame (~5.3 ms @ 48 kHz) safety offset prevents burst audio from colliding with HDA DMA prefetch
-    IOAudioBridge::engSetSampleOffset(mOwner, 256);
-    IOAudioBridge::engSetSampleLatency(mOwner, 512);
+    IOAudioBridge::engSetRunEraseHead(mOwner, false);
     IOAudioBridge::engSetClockIsStable(mOwner, true);
-    // The dynamic engine object bypasses the real IOAudioEngine constructor, so both
-    // numErasesPerBuffer and runEraseHead stay 0. IOAudioFamily only zeroes the mix/sample
-    // buffers when the erase head runs; without it the last buffer keeps looping after
-    // clients stop ("previous sound stuck at the back") and burst playback collides with
-    // stale samples.
-    if (!isInput()) {
-        IOAudioBridge::engSetNumErasesPerBuffer(mOwner, 4); // IOAUDIOENGINE_DEFAULT_NUM_ERASES_PER_BUFFER
-        IOAudioBridge::engSetRunEraseHead(mOwner, true);
-    }
 
     if (!createAudioStream()) {
         IOLog("OpenHDA: failed to create stream for %s\n", endpointName());
         return false;
     }
-    IOAudioBridge::engSetNumSampleFramesPerBuffer(mOwner, kNumSampleFramesPerBuffer);
 
+    recalculateTimingOffsets();
+    IOAudioBridge::engSetNumSampleFramesPerBuffer(mOwner, kNumSampleFramesPerBuffer);
     createAudioControls();
 
     IOAudioSampleRate initialRate{ mSampleRate, 0 };
@@ -243,16 +270,13 @@ bool EngineImpl::createAudioControls() {
         muteCtrl->release();
     }
 
-    // Native AppleHDA-style 'jack' IOAudioToggleControl for Headphone & External Mic
-    // CoreAudio automatically switches default output/input when this transitions 0 <-> 1!
     if (isExternal()) {
-        // Initialize 'jack' to 0 so post-activation updateJackConnected(true) emits a live 0->1 edge to coreaudiod
         if (OSObject *jc = IOAudioBridge::allocToggleControl()) {
             if (IOAudioBridge::togInitSubType(jc, false, kIOAudioControlChannelIDAll,
                                               "All Channels", 0, kJackControlSubType, usage)) {
                 IOAudioBridge::engAddDefaultAudioControl(mOwner, jc);
                 IOAudioBridge::ctlSetReadOnlyFlag(jc);
-                mJackCtrl = jc; // retain for live hardwareValueChanged updates
+                mJackCtrl = jc;
             } else {
                 jc->release();
             }
@@ -266,23 +290,23 @@ void EngineImpl::updateJackConnected(bool connected) {
     if (mJackCtrl) {
         IOAudioBridge::ctlHardwareValueChanged(mJackCtrl, connected ? 1 : 0);
     }
-    if (mStream && isExternal()) {
-        IOAudioBridge::strSetStreamAvailable(mStream, connected);
-        if (mOwner) {
-            IOAudioBridge::engSendFormatChangeNotification(mOwner, mStream);
-        }
-    }
 }
 
 IOReturn EngineImpl::performAudioEngineStart() {
     if (!mTransport || !mOwner) return kIOReturnNotReady;
 
-    // Do NOT zero the DMA ring here. CoreAudio may already have mixed samples
-    // into the mix buffer before start() fires; clearing the ring at this point
-    // discarded those samples and produced a click on every short playback.
-    // The ring is cleared in performAudioEngineStop() instead.
-    IOAudioBridge::engTakeTimeStamp(mOwner, false);
+    if (mDma.ringVirt) bzero(mDma.ringVirt, mDma.activeBytes);
+    if (mMixBuf)       bzero(mMixBuf, mMixBytes);
+    __asm__ volatile("sfence" ::: "memory");
+
+    // Match AppleHDAEngine::performAudioEngineStart: start DMA and wait for LPIB advance before initial timestamp
     mTransport->startStream(mDma);
+    for (int w = 0; w < 200; ++w) {
+        if (mTransport->getStreamLPIB(mDma) > 0) break;
+        IODelay(10);
+    }
+    IOAudioBridge::engTakeTimeStamp(mOwner, false);
+
     mRunning   = true;
     IOAudioBridge::engSetState(mOwner, kIOAudioEngineRunning);
     mHpfPrevIn[0]  = mHpfPrevIn[1]  = 0.0f;
@@ -309,22 +333,16 @@ IOReturn EngineImpl::performAudioEngineStop() {
     mRunning = false;
     if (mOwner) IOAudioBridge::engSetState(mOwner, kIOAudioEngineStopped);
     mTransport->stopStream(mDma);
-    // Clear while the stream is stopped. This prevents the previous short
-    // playback from lingering in the ring and lets the next start go straight
-    // to freshly mixed samples without a start-time bzero discontinuity.
-    if (mDma.ringVirt && mDma.activeBytes) bzero(mDma.ringVirt, mDma.activeBytes);
-    if (mMixBuf && mMixBytes) bzero(mMixBuf, mMixBytes);
+    if (mDma.ringVirt && mDma.activeBytes) {
+        bzero(mDma.ringVirt, mDma.activeBytes);
+        __asm__ volatile("sfence" ::: "memory");
+    }
     return kIOReturnSuccess;
 }
 
 UInt32 EngineImpl::getCurrentSampleFrame() {
     if (!mTransport || mBytesPerFrame == 0) return 0;
-    const UInt32 frames = mTransport->getStreamLPIB(mDma) / mBytesPerFrame;
-    // AppleHDAEngine::getCurrentSampleFrame() reports 0 once LPIB reaches the
-    // cyclic buffer length instead of returning the modulo remainder. Keeping
-    // the modulo introduced a small positive position right at each wrap, which
-    // shifts the erase head/clip window and can crackle at the loop boundary.
-    return (frames < kNumSampleFramesPerBuffer) ? frames : 0;
+    return (mTransport->getStreamLPIB(mDma) / mBytesPerFrame) % kNumSampleFramesPerBuffer;
 }
 
 IOReturn EngineImpl::performFormatChange(void *,
@@ -337,15 +355,6 @@ IOReturn EngineImpl::performFormatChange(void *,
 
     if (newSampleRate && newSampleRate->whole > 0) {
         mSampleRate = newSampleRate->whole;
-        // performFormatChange() used to reconfigure the HDA controller but leave
-        // IOAudioEngine's own sampleRate at the old value. The erase-head timer,
-        // timestamp loop period and CoreAudio's rate tracking then disagree with
-        // the hardware after a 44.1/48 kHz switch, producing intermittent
-        // position drift and tearing. Publish the new rate back to the engine.
-        if (mOwner) {
-            IOAudioSampleRate engineRate{ mSampleRate, newSampleRate->fraction };
-            IOAudioBridge::engSetSampleRate(mOwner, &engineRate);
-        }
     }
     if (newFormat) {
         mBitDepth      = static_cast<UInt8>(newFormat->fBitDepth);
@@ -354,23 +363,46 @@ IOReturn EngineImpl::performFormatChange(void *,
     }
 
     const UInt32 cyclicBytes = kNumSampleFramesPerBuffer * mBytesPerFrame;
+    if (mMixBuf && mMixBytes) bzero(mMixBuf, mMixBytes);
     if (mStream) IOAudioBridge::strSetSampleBuffer(mStream, mDma.ringVirt, cyclicBytes);
+    recalculateTimingOffsets();
+    if (mOwner) IOAudioBridge::engSetNumSampleFramesPerBuffer(mOwner, kNumSampleFramesPerBuffer);
+
     const uint16_t fmtWord = hdaMakeStreamFormat(mSampleRate, mBitDepth, kNumChannels);
     mTransport->configureStream(mDma, cyclicBytes, fmtWord);
+
+    // Publish the new rate back to IOAudioEngine: erase-head timing and
+    // takeTimeStamp tracking are derived from it, and leaving it stale makes
+    // the reported position drift after a 44.1/48 kHz switch.
+    if (mOwner) {
+        IOAudioSampleRate applied{ mSampleRate, 0 };
+        IOAudioBridge::engSetSampleRate(mOwner, &applied);
+    }
     if (isInput()) {
         mCore->configureInputPathStream(isExternal(), mDma.streamTag, fmtWord);
     } else {
         mCore->configureOutputPathStream(isExternal(), mDma.streamTag, fmtWord);
     }
 
-    if (mOwner) {
-        char fbuf[128];
-        snprintf(fbuf, sizeof(fbuf), "%s rate=%u bits=%u width=%u bpf=%u FMT=0x%04X",
-                 endpointName(), mSampleRate, mBitDepth, mBitWidth, mBytesPerFrame, fmtWord);
-        reinterpret_cast<IOService *>(mOwner)->setProperty("OpenHDADiagFormat", fbuf);
-    }
-
     if (wasRunning) performAudioEngineStart();
+    return kIOReturnSuccess;
+}
+
+IOReturn EngineImpl::eraseOutputSamples(const void *mixBuf, void *sampleBuf,
+                                        UInt32 firstSampleFrame, UInt32 numSampleFrames,
+                                        const IOAudioStreamFormat *streamFormat, void *) {
+    if (!streamFormat || numSampleFrames == 0) return kIOReturnSuccess;
+    if (firstSampleFrame + numSampleFrames > kNumSampleFramesPerBuffer) return kIOReturnBadArgument;
+    if (mixBuf) {
+        const UInt32 floatBytes = numSampleFrames * streamFormat->fNumChannels * sizeof(float);
+        const UInt32 floatOff   = firstSampleFrame * streamFormat->fNumChannels * sizeof(float);
+        bzero(const_cast<uint8_t *>(static_cast<const uint8_t *>(mixBuf)) + floatOff, floatBytes);
+    }
+    if (sampleBuf) {
+        const UInt32 bytesPerFrame = streamFormat->fNumChannels * (streamFormat->fBitWidth / 8);
+        bzero(static_cast<uint8_t *>(sampleBuf) + firstSampleFrame * bytesPerFrame, numSampleFrames * bytesPerFrame);
+    }
+    __asm__ volatile("sfence" ::: "memory");
     return kIOReturnSuccess;
 }
 
@@ -379,6 +411,10 @@ IOReturn EngineImpl::clipOutputSamples(const void *mixBuf, void *sampleBuf,
                                        const IOAudioStreamFormat *streamFormat, void *) {
     mClipCalls = mClipCalls + 1;
     if (!mixBuf || !sampleBuf || !streamFormat || numSampleFrames == 0) return kIOReturnSuccess;
+    if (streamFormat->fSampleFormat != kIOAudioStreamSampleFormatLinearPCM) return kIOReturnBadArgument;
+    if (firstSampleFrame + numSampleFrames > kNumSampleFramesPerBuffer) return kIOReturnBadArgument;
+
+    ScopedMxcsrGuard mxcsrGuard;
 
     const UInt32 ch = streamFormat->fNumChannels;
     const UInt32 startSample = firstSampleFrame * ch;
@@ -404,13 +440,33 @@ IOReturn EngineImpl::clipOutputSamples(const void *mixBuf, void *sampleBuf,
         }
     }
 
-    int32_t pk = mPeak;
-    for (UInt32 i = 0; i < sampleCount; ++i) {
-        float a = src[i] < 0.0f ? -src[i] : src[i];
-        int32_t pm = static_cast<int32_t>(a * 1000.0f);
-        if (pm > pk) pk = pm;
+    __asm__ volatile("sfence" ::: "memory");
+
+    // Track peak with a stride so the IORegistry diagnostics work without the
+    // openhda_debug boot argument and without scanning every sample.
+    {
+        int32_t pk = mPeak;
+        for (UInt32 i = 0; i < sampleCount; i += 8) {
+            float a = src[i] < 0.0f ? -src[i] : src[i];
+            int32_t pm = static_cast<int32_t>(a * 1000.0f);
+            if (pm > pk) pk = pm;
+        }
+        mPeak = pk;
     }
-    mPeak = pk;
+
+    // The IOAudioEngine erase head cannot be used: this object is built with a
+    // placement-new IOService (IOAudioEngine's constructor never runs), so
+    // eraseHeadTimerEvent is NULL and runEraseHead must stay false. Without an
+    // erase head IOAudioFamily's default mixOutputSamples keeps *adding* the
+    // client audio on top of the previous lap, so the mix buffer ramps up until
+    // it clips, then CoreAudio resyncs - heard as a pop every 1-1.5 s.
+    // Do the erase head's job here: drop the region we just consumed.
+    if (mixBuf) {
+        bzero(const_cast<float *>(static_cast<const float *>(mixBuf)) + startSample,
+              sampleCount * sizeof(float));
+        __asm__ volatile("sfence" ::: "memory");
+    }
+
     return kIOReturnSuccess;
 }
 
@@ -419,6 +475,9 @@ IOReturn EngineImpl::convertInputSamples(const void *sampleBuf, void *destBuf,
                                          const IOAudioStreamFormat *streamFormat, void *) {
     mConvCalls = mConvCalls + 1;
     if (!sampleBuf || !destBuf || !streamFormat || numSampleFrames == 0) return kIOReturnSuccess;
+    if (firstSampleFrame + numSampleFrames > kNumSampleFramesPerBuffer) return kIOReturnBadArgument;
+
+    ScopedMxcsrGuard mxcsrGuard;
 
     const UInt32 ch = streamFormat->fNumChannels;
     const UInt32 startSample = firstSampleFrame * ch;
@@ -426,16 +485,13 @@ IOReturn EngineImpl::convertInputSamples(const void *sampleBuf, void *destBuf,
     float *dst = static_cast<float *>(destBuf);
 
     constexpr float kHpfAlpha = 0.989f; // ~80 Hz 1st-order DC-blocker / rumble high-pass at 48 kHz
-    const float hpfAlpha = (mSampleRate >= 176400) ? 0.99725f
-                         : (mSampleRate >= 88200)  ? 0.99452f
-                         : kHpfAlpha;
     if (streamFormat->fBitWidth == 32) {
         const auto *src = static_cast<const int32_t *>(sampleBuf) + startSample;
         constexpr float kScale24 = 1.0f / 8388608.0f;
         for (UInt32 i = 0; i < sampleCount; ++i) {
             const float x = static_cast<float>(src[i] >> 8) * kScale24;
             const UInt32 c = (ch == 2) ? (i & 1u) : 0u;
-            const float y = x - mHpfPrevIn[c] + hpfAlpha * mHpfPrevOut[c];
+            const float y = x - mHpfPrevIn[c] + kHpfAlpha * mHpfPrevOut[c];
             mHpfPrevIn[c]  = x;
             mHpfPrevOut[c] = y;
             dst[i] = y;
@@ -446,43 +502,41 @@ IOReturn EngineImpl::convertInputSamples(const void *sampleBuf, void *destBuf,
         for (UInt32 i = 0; i < sampleCount; ++i) {
             const float x = static_cast<float>(src[i]) * kScale16;
             const UInt32 c = (ch == 2) ? (i & 1u) : 0u;
-            const float y = x - mHpfPrevIn[c] + hpfAlpha * mHpfPrevOut[c];
+            const float y = x - mHpfPrevIn[c] + kHpfAlpha * mHpfPrevOut[c];
             mHpfPrevIn[c]  = x;
             mHpfPrevOut[c] = y;
             dst[i] = y;
         }
     }
 
-    int32_t pk = mPeak;
-    for (UInt32 i = 0; i < sampleCount; ++i) {
-        float a = dst[i] < 0.0f ? -dst[i] : dst[i];
-        int32_t pm = static_cast<int32_t>(a * 1000.0f);
-        if (pm > pk) pk = pm;
+    if (mTransport && mTransport->isDebugEnabled()) {
+        int32_t pk = mPeak;
+        for (UInt32 i = 0; i < sampleCount; ++i) {
+            float a = dst[i] < 0.0f ? -dst[i] : dst[i];
+            int32_t pm = static_cast<int32_t>(a * 1000.0f);
+            if (pm > pk) pk = pm;
+        }
+        mPeak = pk;
     }
-    mPeak = pk;
     return kIOReturnSuccess;
 }
 
 void EngineImpl::handleBufferWrapInterrupt() {
     if (!mRunning || !mOwner) return;
 
-    // AppleHDA-exact LPIB-compensated wrap timestamp (must run FIRST, zero locks/allocs before takeTimeStamp)
     uint64_t nowAbs = 0;
     clock_get_uptime(&nowAbs);
     const UInt32 curFrame = getCurrentSampleFrame();
-    const UInt32 halfBuf  = kNumSampleFramesPerBuffer / 2;
-    const UInt32 deltaFrames = (curFrame <= halfBuf) ? curFrame : (kNumSampleFramesPerBuffer - curFrame);
-    const uint64_t deltaNs = (mSampleRate > 0)
-        ? (static_cast<uint64_t>(deltaFrames) * 1000000000ULL) / static_cast<uint64_t>(mSampleRate)
-        : 0ULL;
-    uint64_t deltaAbs = 0;
-    nanoseconds_to_absolutetime(deltaNs, &deltaAbs);
-    uint64_t wrapAbs = (curFrame <= halfBuf) ? (nowAbs - deltaAbs) : (nowAbs + deltaAbs);
+    uint64_t wrapAbs = nowAbs;
+    if (curFrame > 0 && curFrame <= (kNumSampleFramesPerBuffer / 4) && mSampleRate > 0) {
+        const uint64_t deltaNs = (static_cast<uint64_t>(curFrame) * 1000000000ULL) / static_cast<uint64_t>(mSampleRate);
+        uint64_t deltaAbs = 0;
+        nanoseconds_to_absolutetime(deltaNs, &deltaAbs);
+        if (nowAbs > deltaAbs) wrapAbs = nowAbs - deltaAbs;
+    }
     IOAudioBridge::engTakeTimeStamp(mOwner, true, reinterpret_cast<AbsoluteTime *>(&wrapAbs));
 
     ++mWrapCount;
-    // Publish periodically even without openhda_debug so loop/timestamp health
-    // can be checked from IORegistry on a normal boot.
     if (mTransport && (mWrapCount == 1 || (mWrapCount % 100 == 0))) {
         char wbuf[160];
         snprintf(wbuf, sizeof(wbuf), "wraps=%u mix=%u clip=%u conv=%u peak=%d/1000 LPIB=%u",
@@ -490,6 +544,7 @@ void EngineImpl::handleBufferWrapInterrupt() {
                  static_cast<unsigned>(mConvCalls), static_cast<int>(mPeak),
                  mTransport->getStreamLPIB(mDma));
         reinterpret_cast<IOService *>(mOwner)->setProperty("OpenHDADiagWrap", wbuf);
+        mPeak = 0; // report peak per 100-lap window instead of latching the max
     }
 }
 

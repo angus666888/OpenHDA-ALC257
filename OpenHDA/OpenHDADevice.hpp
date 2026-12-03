@@ -51,11 +51,9 @@ private:
     DynamicAudioEngineObj *mEngineObjs[kMaxEngines] = {};
     EngineImpl            *mEngines[kMaxEngines]    = {};
     uint32_t               mEngineCount             = 0;
+    bool                   mAllowInput              = true;
     IOWorkLoop            *mWorkLoop  = nullptr;
     IOTimerEventSource    *mJackTimer = nullptr;
-    // -1 forces the first sync to publish the real jack state to CoreAudio.
-    int8_t                 mLastJackHp  = -1;
-    int8_t                 mLastJackMic = -1;
 };
 
 } // namespace OpenHDA
