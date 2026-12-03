@@ -179,39 +179,19 @@ static inline uint32_t hdaMakeVerb(uint8_t cad, uint8_t nid, uint32_t verb, uint
 }
 
 // Encode HDA 16-bit Stream Format word (SDnFMT / Converter Format)
-//
-// PCM field layout (HDA spec 3.7.1):
-//   bits 15:14  format type    00 = PCM
-//   bits 13:11  divisor        number of divisions, 0 = /1
-//   bits 10:8   sample rate    0=48k 1=44.1k 2=96k 3=88.2k 4=192k 5=176.4k
-//   bits  7:4   sample size    1=16 2=20 3=24 4=32
-//   bits  3:0   channels - 1
-//
-// Sanity check against known-good words: 48k/16/2ch = 0x0011 and
-// 48k/24/2ch = 0x0031, which is the value the output engines actually
-// reported (FMT=0x0031) while audio played correctly. 44.1k/24/2ch = 0x0131,
-// 192k/24/2ch = 0x0431.
-//
-// Do NOT go back to shifting base/mult/div into bits 15:8
-// ((base<<14)|(mult<<11)|(div<<8)). That layout is wrong for PCM: 48 kHz
-// happened to survive because base, mult and div are all zero there, so the
-// word came out as the valid 0x0031. Every other rate produced garbage --
-// 192 kHz became 0x1831, whose bits 12:11 are reserved for PCM, and the codec
-// rejected the format outright, so the internal microphone (which CoreAudio
-// opens at 192 kHz) captured pure silence. 44.1 kHz became 0x4031, i.e. format
-// type 01 = AC'97, not PCM.
 static inline uint16_t hdaMakeStreamFormat(uint32_t sampleRate, uint8_t bitDepth, uint8_t channels) {
-    uint16_t rate = 0;
+    uint16_t base = 0; // 0 = 48 kHz base, 1 = 44.1 kHz base
+    uint16_t mult = 0; // 0=x1, 1=x2, 2=x3, 3=x4
+    uint16_t div  = 0; // 0=/1
+
     switch (sampleRate) {
-        case 44100:  rate = 1; break;
-        case 48000:  rate = 0; break;
-        case 88200:  rate = 3; break;
-        case 96000:  rate = 2; break;
-        case 176400: rate = 5; break;
-        case 192000: rate = 4; break;
-        case 352800: rate = 7; break;
-        case 384000: rate = 6; break;
-        default:     rate = 0; break;
+        case 44100:  base = 1; mult = 0; div = 0; break;
+        case 48000:  base = 0; mult = 0; div = 0; break;
+        case 88200:  base = 1; mult = 1; div = 0; break;
+        case 96000:  base = 0; mult = 1; div = 0; break;
+        case 176400: base = 1; mult = 3; div = 0; break;
+        case 192000: base = 0; mult = 3; div = 0; break;
+        default:     base = 0; mult = 0; div = 0; break;
     }
 
     uint16_t bits = 1; // 16-bit
@@ -219,9 +199,15 @@ static inline uint16_t hdaMakeStreamFormat(uint32_t sampleRate, uint8_t bitDepth
     else if (bitDepth == 20) bits = 2; // 20-bit in 32-bit container
     else if (bitDepth == 32) bits = 4; // 32-bit
 
-    const uint16_t chan = (channels > 0) ? static_cast<uint16_t>((channels - 1) & 0x0Fu) : 0u;
+    uint16_t chan = (channels > 0) ? static_cast<uint16_t>((channels - 1) & 0x0Fu) : 1u;
 
-    return static_cast<uint16_t>((rate << 8) | (bits << 4) | chan);
+    return static_cast<uint16_t>(
+        (base << 14) |
+        (mult << 11) |
+        (div  << 8)  |
+        (bits << 4)  |
+        chan
+    );
 }
 
 } // namespace OpenHDA
