@@ -1,6 +1,14 @@
 # OpenHDA-ALC257
 
+
+由于OpenHDA-Universal的自动配置超过预期，不再设置单独的适配项目。通用自动扫描OpenHDA项目在[OpenHDA-Universal](https://www.google.com/search?q=https://github.com/angus666888/OpenHDA-Universal)。ALC257使用通用方案。
+
+
+
+
 面向 **Lenovo Y7000p-2020h（Realtek ALC257）** 与 **macOS 26（x86_64）** 的纯 `IOAudioFamily` 单 kext HD Audio 驱动：零外部 kext 依赖、零系统分区修改、保留 SIP 与 `AppleUSBAudio`，直接通过 OpenCore EFI 注入即可工作。
+
+
 
 > 如果你使用的是其他型号的标准 HDA 声卡，欢迎查看通用适配版本（含 AI Agent 辅助提示词与实机对照范本）：[OpenHDA-Universal](https://www.google.com/search?q=https://github.com/angus666888/OpenHDA-Universal)。
 
